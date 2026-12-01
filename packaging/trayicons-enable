@@ -1,0 +1,55 @@
+#!/usr/bin/gjs -m
+// trayicons-enable: turn the Tray Icons extension on for the current user, before the next login.
+//
+// `gnome-extensions enable` asks the RUNNING shell, which only learns about a system-wide extension
+// when it starts, so right after `dnf install` it answers "does not exist". This adds the UUID to the
+// org.gnome.shell `enabled-extensions` list instead (keeping every other entry, never duplicating) and
+// takes it off `disabled-extensions`. The shell loads it at the next login; if it already knows the
+// extension (an upgrade) it enables it at once.
+//
+// Only one tray can own the StatusNotifierWatcher name, so enabling also turns off the AppIndicator
+// extension (the upstream one and Ubuntu's copy) if it is on. --remove leaves them off; turn one back on
+// in the Extensions app if you want it.
+//
+//   trayicons-enable             enable
+//   trayicons-enable --remove    take Tray Icons off the enabled list again
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+import System from 'system';
+
+const {programArgs} = System;
+
+const UUID = 'trayicons@djshiye.github.io';
+const OTHER_TRAYS = ['appindicatorsupport@rgcjonas.gmail.com', 'ubuntu-appindicators@ubuntu.com'];
+const remove = programArgs.includes('--remove');
+
+if (programArgs.some(a => a !== '--remove')) {
+    printerr('usage: trayicons-enable [--remove]');
+    System.exit(2);
+}
+
+// Under sudo this would change root's settings, not yours.
+if (GLib.getenv('SUDO_USER'))
+    printerr('Note: you ran this with sudo, so it changes the settings of root. Run it as yourself, without sudo.');
+
+const settings = new Gio.Settings({schema_id: 'org.gnome.shell'});
+const enabled = settings.get_strv('enabled-extensions');
+const disabled = settings.get_strv('disabled-extensions');
+
+if (remove) {
+    settings.set_strv('enabled-extensions', enabled.filter(u => u !== UUID));
+    print(`${UUID} removed from enabled-extensions.`);
+} else {
+    if (!enabled.includes(UUID))
+        settings.set_strv('enabled-extensions', [...enabled, UUID]);
+    const nowEnabled = settings.get_strv('enabled-extensions').filter(u => !OTHER_TRAYS.includes(u));
+    settings.set_strv('enabled-extensions', nowEnabled);
+    settings.set_strv('disabled-extensions', [
+        ...disabled.filter(u => u !== UUID && !OTHER_TRAYS.includes(u)),
+        ...OTHER_TRAYS,
+    ]);
+    if (enabled.some(u => OTHER_TRAYS.includes(u)))
+        print('Turned off the AppIndicator extension: Tray Icons replaces it.');
+    print(`${UUID} will be enabled. Log out and back in to start it.`);
+}
+Gio.Settings.sync();

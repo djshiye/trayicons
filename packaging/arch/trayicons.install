@@ -1,0 +1,7 @@
+post_install() {
+    echo "Tray Icons: run  trayicons-enable  as yourself (not with sudo), then log out and back in."
+}
+
+post_upgrade() {
+    echo "Tray Icons: log out and back in to load the new version."
+}

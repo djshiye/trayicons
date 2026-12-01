@@ -1,0 +1,15 @@
+[trayicons]
+name=Tray Icons
+baseurl=https://djshiye.github.io/trayicons/rpms/
+enabled=1
+# Only the trayicons package is ever taken from here, whatever else appears.
+includepkgs=trayicons
+# The packages and the repository metadata are signed with Dino's own OpenPGP key,
+# on Dino's PC (docs/SIGNING.md). dnf refuses anything this key didn't sign. The key
+# comes with the package and is never fetched from the web, so nobody can swap it
+# through the website.
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-trayicons
+metadata_expire=1h
+skip_if_unavailable=True

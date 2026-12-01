@@ -1,0 +1,71 @@
+# Cheap checks for the extension, on pull requests and pushes to main that touch it, and as
+# the first gate of the Release workflow (which calls this file). One small job on
+# ubuntu-latest: no matrix, no containers.
+name: CI
+
+on:
+  pull_request:
+    paths:
+      - "trayicons@djshiye.github.io/**"
+      - "eslint.config.mjs"
+      - "packaging/**"
+      - ".github/workflows/ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "trayicons@djshiye.github.io/**"
+      - "eslint.config.mjs"
+      - "packaging/**"
+      - ".github/workflows/ci.yml"
+  workflow_call:
+
+permissions:
+  contents: read
+
+# A newer push to a pull request replaces the run before it. Nothing else is cancelled: not a
+# push to main, and never the run a release calls. (A called workflow's group differs from its
+# caller's.)
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      - name: ESLint
+        run: npx --yes eslint@9.17.0 trayicons@djshiye.github.io
+
+      - name: Schema compiles
+        run: |
+          command -v glib-compile-schemas >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq libglib2.0-bin; }
+          glib-compile-schemas --strict --dry-run trayicons@djshiye.github.io/schemas
+
+      - name: metadata.json is valid
+        run: |
+          python3 - <<'PY'
+          import json, re, sys
+          d = "trayicons@djshiye.github.io"
+          m = json.load(open(f"{d}/metadata.json"))
+          for k in ("uuid", "name", "description", "shell-version", "version-name", "settings-schema"):
+              assert k in m, f"metadata.json has no {k}"
+          assert m["uuid"] == d, "uuid must match the folder name"
+          assert re.fullmatch(r"[0-9]+(\.[0-9]+)*", m["version-name"]), "version-name must be digits and dots (it is the package version)"
+          print("version", m["version-name"], "for GNOME", ", ".join(m["shell-version"]))
+          PY
+
+      - name: Packaging scripts parse, and the signer carries the same repo_index.py
+        run: |
+          for f in packaging/*.sh packaging/trayicons-sign packaging/deb/*.sh packaging/deb/postinst packaging/deb/postrm packaging/arch/*.sh packaging/arch/PKGBUILD; do bash -n "$f"; done
+          python3 -m py_compile packaging/repo_index.py
+          python3 - <<'PY'
+          s = open("packaging/trayicons-sign").read()
+          a = s.index("<<'REPO_INDEX_EOF'\n") + len("<<'REPO_INDEX_EOF'\n")
+          b = s.index("REPO_INDEX_EOF\n)")
+          assert s[a:b] == open("packaging/repo_index.py").read(), "packaging/trayicons-sign carries a different repo_index.py"
+          PY

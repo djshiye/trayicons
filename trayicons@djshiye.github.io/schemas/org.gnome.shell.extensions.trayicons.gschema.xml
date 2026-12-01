@@ -1,0 +1,134 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist gettext-domain="trayicons">
+  <schema id="org.gnome.shell.extensions.trayicons" path="/org/gnome/shell/extensions/trayicons/">
+
+    <!-- Placement -->
+    <key name="tray-position" type="s">
+      <choices>
+        <choice value="left"/>
+        <choice value="center"/>
+        <choice value="right"/>
+      </choices>
+      <default>'right'</default>
+      <summary>Panel area that holds the tray</summary>
+    </key>
+    <key name="tray-index" type="i">
+      <range min="0" max="20"/>
+      <default>0</default>
+      <summary>Position of the tray inside its panel area (0 = first)</summary>
+    </key>
+
+    <!-- Appearance -->
+    <key name="icon-size" type="i">
+      <range min="12" max="32"/>
+      <default>16</default>
+      <summary>Icon size in pixels</summary>
+    </key>
+    <key name="icon-spacing" type="i">
+      <range min="0" max="16"/>
+      <default>4</default>
+      <summary>Horizontal padding on each side of an icon, in pixels</summary>
+    </key>
+    <key name="icon-style" type="s">
+      <choices>
+        <choice value="original"/>
+        <choice value="symbolic"/>
+        <choice value="desaturate"/>
+      </choices>
+      <default>'original'</default>
+      <summary>How icons are drawn</summary>
+      <description>original: as the app provides them. symbolic: prefer monochrome theme icons that follow the panel colour, and desaturate the rest. desaturate: grey-scale every icon.</description>
+    </key>
+    <key name="icon-opacity" type="i">
+      <range min="30" max="100"/>
+      <default>100</default>
+      <summary>Icon opacity in percent</summary>
+    </key>
+    <key name="icon-brightness" type="i">
+      <range min="-50" max="50"/>
+      <default>0</default>
+      <summary>Icon brightness adjustment in percent</summary>
+    </key>
+    <key name="icon-contrast" type="i">
+      <range min="-50" max="50"/>
+      <default>0</default>
+      <summary>Icon contrast adjustment in percent</summary>
+    </key>
+    <key name="group-style" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="glass"/>
+      </choices>
+      <default>'none'</default>
+      <summary>Background behind the whole tray</summary>
+      <description>glass: a soft translucent rounded "pill" that suits blurred and transparent panels.</description>
+    </key>
+
+    <!-- Behaviour -->
+    <key name="left-click-action" type="s">
+      <choices>
+        <choice value="activate"/>
+        <choice value="menu"/>
+      </choices>
+      <default>'activate'</default>
+      <summary>What a left click does</summary>
+    </key>
+    <key name="middle-click-action" type="s">
+      <choices>
+        <choice value="secondary"/>
+        <choice value="menu"/>
+        <choice value="none"/>
+      </choices>
+      <default>'secondary'</default>
+      <summary>What a middle click does</summary>
+    </key>
+    <key name="scroll-enabled" type="b">
+      <default>true</default>
+      <summary>Forward mouse-wheel scrolling to apps</summary>
+    </key>
+    <key name="show-tooltips" type="b">
+      <default>true</default>
+      <summary>Show the app's tooltip when hovering an icon</summary>
+    </key>
+    <key name="hide-passive" type="b">
+      <default>false</default>
+      <summary>Hide icons that apps mark as passive (idle)</summary>
+    </key>
+    <key name="attention-highlight" type="b">
+      <default>true</default>
+      <summary>Highlight icons that need attention</summary>
+    </key>
+    <key name="legacy-tray" type="b">
+      <default>true</default>
+      <summary>Show legacy (XEmbed) tray icons from older X11 apps</summary>
+    </key>
+
+    <!-- Per-icon management -->
+    <key name="icon-order" type="as">
+      <default>[]</default>
+      <summary>Preferred icon order, by icon key</summary>
+    </key>
+    <key name="hidden-icons" type="as">
+      <default>[]</default>
+      <summary>Icon keys that are never shown</summary>
+    </key>
+    <key name="collapsed-icons" type="as">
+      <default>[]</default>
+      <summary>Icon keys that live in the overflow drawer</summary>
+    </key>
+    <key name="overflow-expanded" type="b">
+      <default>false</default>
+      <summary>Whether the overflow drawer is open</summary>
+    </key>
+    <key name="known-icons" type="as">
+      <default>[]</default>
+      <summary>Icons seen so far (written by the extension, read by preferences)</summary>
+      <description>Each entry is a JSON object: {"key": string, "title": string, "iconName": string, "active": bool}.</description>
+    </key>
+
+    <key name="debug-logging" type="b">
+      <default>false</default>
+      <summary>Write extra diagnostics to the system journal</summary>
+    </key>
+  </schema>
+</schemalist>

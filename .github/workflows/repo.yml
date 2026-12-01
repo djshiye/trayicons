@@ -1,0 +1,208 @@
+# Publishes the dnf, apt and pacman repositories, and the project page, on GitHub Pages
+# (https://djshiye.github.io/trayicons/), so `sudo dnf upgrade`, `apt upgrade` and
+# `pacman -Syu` pick up new versions. The packages and the repository metadata are signed on
+# Dino's PC with Dino's own OpenPGP key (packaging/trayicons-sign, see docs/SIGNING.md), which
+# uploads them to the release as dnf-repo.tar.gz and starts this workflow. This workflow only
+# checks every signature against packaging/RPM-GPG-KEY-trayicons on main and publishes; it has
+# no key and can't sign anything. Users add the repositories once with the install commands in
+# docs/INSTALL.md, which check the key's fingerprint and install trayicons from here (the
+# package carries trayicons.repo, the apt source and the key).
+#
+# The site serves the release and the two before it (so `dnf downgrade` can roll back), and
+# never goes back to an older version than the one it serves.
+name: Repositories
+
+on:
+  # Started by trayicons-sign on Dino's PC once it has signed a release, or by hand from the
+  # Actions tab.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish, for example v1.0"
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  # The Pages address follows the repository's name.
+  SITE: https://djshiye.github.io/${{ github.event.repository.name }}
+
+jobs:
+  # Before anything is published, apt and pacman themselves must accept the signed
+  # Ubuntu and Arch repositories, trusting only the key on main.
+  apt:
+    if: github.repository == 'djshiye/trayicons' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    container: ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db  # pinned; bump on purpose
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: main
+          sparse-checkout: packaging
+      - name: apt accepts the signed repository
+        env:
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          case "$TAG" in v[0-9]*) ;; *) echo "not a release tag: $TAG"; exit 1 ;; esac
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates >/dev/null
+          curl -fsSLo bundle.tar.gz "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/dnf-repo.tar.gz"
+          tar -tzf bundle.tar.gz | grep -qx 'apt/' || { echo "no apt/ in the bundle: sign $TAG again with the current trayicons-sign"; exit 1; }
+          mkdir -p /srv/site && tar -xzf bundle.tar.gz -C /srv/site --no-same-owner apt
+          chmod -R a+rX /srv/site   # the signer packs owner-only files; apt reads them as _apt
+          install -Dm644 packaging/RPM-GPG-KEY-trayicons /usr/share/keyrings/trayicons.asc
+          # The same source line the package installs, pointed at the files from the bundle.
+          sed 's|https://djshiye.github.io/trayicons/apt/|file:///srv/site/apt/|' packaging/deb/trayicons.sources > /etc/apt/sources.list.d/trayicons.sources
+          apt-get update -o APT::Update::Error-Mode=any 2>&1 | tee update.log
+          grep -qiE '^(W|E):' update.log && { echo "apt did not accept the repository"; exit 1; }
+          cd /tmp && apt-get download "trayicons=${TAG#v}-1"   # checks the hash from the signed index
+          ls -l /tmp/trayicons_*.deb
+
+  pacman:
+    if: github.repository == 'djshiye/trayicons' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    container: archlinux@sha256:375a401bb3c6376b37f40b6dfa25067db37ec78d0b7af67ae6315f43a0184a9d  # pinned; bump on purpose
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: main
+          sparse-checkout: packaging
+      - name: pacman accepts the signed repository
+        env:
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          case "$TAG" in v[0-9]*) ;; *) echo "not a release tag: $TAG"; exit 1 ;; esac
+          curl -fsSLo bundle.tar.gz "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/dnf-repo.tar.gz"
+          tar -tzf bundle.tar.gz | grep -qx 'arch/' || { echo "no arch/ in the bundle: sign $TAG again with the current trayicons-sign"; exit 1; }
+          mkdir -p /srv/site && tar -xzf bundle.tar.gz -C /srv/site --no-same-owner arch
+          chmod -R a+rX /srv/site
+          pacman-key --init >/dev/null
+          pacman-key --add packaging/RPM-GPG-KEY-trayicons
+          fpr="$(gpg --batch --with-colons --show-keys packaging/RPM-GPG-KEY-trayicons | awk -F: '$1 == "fpr" { print $10; exit }')"
+          pacman-key --lsign-key "$fpr"
+          printf '\n[trayicons]\nSigLevel = Required DatabaseRequired\nServer = file:///srv/site/arch\n' >> /etc/pacman.conf
+          pacman -Sy
+          pacman -Swdd --noconfirm trayicons        # checks the package signature too
+          pacman -Si trayicons | grep -E "^Version +: ${TAG#v}-"
+
+  publish:
+    needs: [apt, pacman]
+    # Only in this repository (never a fork), and only when run on main.
+    if: github.repository == 'djshiye/trayicons' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container: fedora:44@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e  # pinned; bump on purpose
+    permissions:
+      contents: read    # read tags and the repo file
+      pages: write      # publish the site
+      id-token: write   # required by deploy-pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Tools
+        run: dnf install -y --setopt=install_weak_deps=False rpm gnupg2 tar gzip git-core curl
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: main
+          fetch-depth: 0   # tags and history, to check the release below
+
+      - name: Which release
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          git config --global --add safe.directory "$PWD"
+          tag="$INPUT_TAG"
+          case "$tag" in v[0-9]*) ;; *) echo "not a release tag: $tag"; exit 1 ;; esac
+          # A real release: the tag exists here and is on main.
+          git rev-parse -q --verify "refs/tags/$tag" >/dev/null || { echo "no tag $tag"; exit 1; }
+          git merge-base --is-ancestor "$tag" origin/main || { echo "$tag is not on main"; exit 1; }
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+
+      - name: Get the signed repository and check every signature
+        run: |
+          # Signed on Dino's PC (packaging/trayicons-sign) and uploaded to the release as
+          # dnf-repo.tar.gz. Nothing is published unless every package and the repository
+          # metadata are signed by the key in packaging/RPM-GPG-KEY-trayicons on main. The
+          # private key is never on GitHub.
+          key=packaging/RPM-GPG-KEY-trayicons
+          test -s "$key" || { echo "no $key on main"; exit 1; }
+          curl -fsSLo bundle.tar.gz "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/dnf-repo.tar.gz" \
+            || { echo "release $TAG has no dnf-repo.tar.gz yet: run trayicons-sign $TAG on Dino's PC"; exit 1; }
+          # Only plain files and folders under rpms/, apt/ and arch/, with plain names.
+          tar -tvzf bundle.tar.gz > list.txt
+          awk '{ print substr($1, 1, 1) }' list.txt | grep -qv '^[-d]$' && { echo "refusing: links or devices in the bundle"; exit 1; }
+          tar -tzf bundle.tar.gz | grep -Evx 'rpms/?|rpms/repodata/?|rpms/[A-Za-z0-9._+~^-]+\.rpm|rpms/repodata/[A-Za-z0-9._-]+|apt/?|apt/[A-Za-z0-9._+~-]+|arch/?|arch/[A-Za-z0-9._+~-]+' \
+            && { echo "refusing: unexpected paths in the bundle"; exit 1; }
+          mkdir -p site
+          tar -xzf bundle.tar.gz -C site --no-same-owner --no-same-permissions
+          # Repository metadata: signed by the key on main.
+          gpg --batch --dearmor < "$key" > key.gpg
+          gpgv --keyring ./key.gpg site/rpms/repodata/repomd.xml.asc site/rpms/repodata/repomd.xml
+          # Each package: signed by that key and nothing else trusted (a fresh rpm root).
+          mkdir -p vroot
+          rpmkeys --root "$PWD/vroot" --import "$key"
+          for p in site/rpms/*.rpm; do
+            rpmkeys --root "$PWD/vroot" --define '_pkgverify_level all' --checksig "$p"
+            test "$(rpm -qp --nosignature --qf '%{name}' "$p")" = trayicons || { echo "refusing: $p"; exit 1; }
+          done
+          # Ubuntu (apt) and Arch (pacman).
+          test -d site/apt && test -d site/arch || { echo "$TAG was signed without the Ubuntu and Arch repositories: update trayicons-sign (docs/SIGNING.md) and sign it again"; exit 1; }
+          gpgv --keyring ./key.gpg site/apt/InRelease
+          gpgv --keyring ./key.gpg site/apt/Release.gpg site/apt/Release
+          for f in site/arch/*.pkg.tar.xz site/arch/trayicons.db site/arch/trayicons.db.tar.gz; do
+            gpgv --keyring ./key.gpg "$f.sig" "$f"
+          done
+          ls site/apt/trayicons_"${TAG#v}"-*_all.deb site/arch/trayicons-"${TAG#v}"-*-any.pkg.tar.xz >/dev/null \
+            || { echo "the bundle has no Ubuntu or Arch package for $TAG"; exit 1; }
+          main="$(ls site/rpms/trayicons-"${TAG#v}"-*.noarch.rpm 2>/dev/null | head -1)"
+          [ -n "$main" ] || { echo "the bundle has no trayicons ${TAG#v}"; exit 1; }
+          echo "EVR=$(rpm -qp --nosignature --qf '%{evr}' "$main")" >> "$GITHUB_ENV"
+          ls -l site/rpms
+
+      - name: Never go back to an older version
+        run: |
+          code="$(curl -sSL -o served.txt -w '%{http_code}' "$SITE/version.txt")"
+          case "$code" in
+            200) served="$(cat served.txt)" ;;
+            404) served="" ;;   # first publish
+            *) echo "could not read the served version (HTTP $code)"; exit 1 ;;
+          esac
+          echo "served: ${served:-nothing yet}, new: $EVR"
+          # Both go into an rpm Lua expression below: allow only version characters.
+          for v in "$EVR" ${served:+"$served"}; do
+            printf '%s' "$v" | grep -Eqx '[0-9A-Za-z.:~^_+-]+' || { echo "refusing: bad version string"; exit 1; }
+          done
+          if [ -n "$served" ]; then
+            cmp="$(rpm --eval "%{lua: print(rpm.vercmp('$EVR', '$served'))}")"
+            [ "$cmp" -ge 0 ] || { echo "refusing: $EVR is older than the served $served"; exit 1; }
+          fi
+
+      - name: Build the site
+        run: |
+          cp packaging/trayicons.repo packaging/RPM-GPG-KEY-trayicons site/
+          echo "$EVR" > site/version.txt
+          # The project page (pages/): never replaces the files above or the signed repositories.
+          sh packaging/build-pages.sh site "${TAG#v}"
+
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa  # v3.0.1
+        with:
+          path: site
+          # One name per attempt: "Re-run failed jobs" adds a second artifact to the same run,
+          # and deploy-pages refuses a name that two artifacts share.
+          name: github-pages-${{ github.run_attempt }}
+
+      - id: deploy
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e  # v4.0.5
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
