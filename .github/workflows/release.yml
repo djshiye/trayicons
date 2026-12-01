@@ -36,7 +36,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1 (first with SHA-256 repository support: v6.0.3)
         with:
           fetch-depth: 0   # main's history, for the check below
 
@@ -76,7 +76,7 @@ jobs:
       - name: Tools
         run: dnf install -y --setopt=install_weak_deps=False rpm-build git gh glib2 gjs python3
 
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1 (first with SHA-256 repository support: v6.0.3)
 
       - name: Version
         id: version
@@ -120,7 +120,7 @@ jobs:
     steps:
       - name: Tools
         run: apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git ca-certificates python3 >/dev/null
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1 (first with SHA-256 repository support: v6.0.3)
       - name: Build
         run: |
           git config --global --add safe.directory "$PWD"
@@ -170,7 +170,7 @@ jobs:
     steps:
       - name: Tools
         run: pacman -Syu --noconfirm --needed base-devel git python >/dev/null
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1 (first with SHA-256 repository support: v6.0.3)
       - name: Build
         run: |
           useradd -m builder
