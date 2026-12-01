@@ -4,10 +4,13 @@
 # version tag (v1.0) is pushed or when run by hand from the Actions tab (that run tags the
 # commit with the version in the extension's metadata.json).
 #
-# The release is made as a DRAFT, so nobody can install the unsigned packages from the
-# release page. The packages are not signed here: Dino signs them on their own PC with
-# `trayicons-sign` (docs/SIGNING.md), which then publishes the draft and starts the
+# The first job refuses a run that is not on main or whose tag does not match the version;
+# every other job needs it. The release is made as a DRAFT. The packages attached to it are
+# the unsigned CI builds, and they stay unsigned, also after the release is published. Dino
+# signs copies on their own PC with `trayicons-sign` (docs/SIGNING.md), which uploads only
+# dnf-repo.tar.gz (the signed repositories), publishes the draft and starts the
 # "Repositories" workflow (repo.yml) that publishes the dnf, apt and pacman repositories.
+# Only that bundle and the repositories on the website are signed.
 # Each package gets a GitHub build provenance attestation here, and trayicons-sign signs only
 # packages whose attestation says this workflow built them from a commit on main.
 name: Release
@@ -26,12 +29,42 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Every other job needs this one, so a refused run stops at once and builds nothing.
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          fetch-depth: 0   # main's history, for the check below
+
+      - name: Only from main
+        # Only main may ship. A hand-started run tags and publishes whatever it runs on,
+        # so it must run on main; a pushed v* tag must point at a commit that is on main.
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "Run the release from main, not $GITHUB_REF"
+            exit 1
+          fi
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "$GITHUB_SHA ($GITHUB_REF) is not on main"; exit 1; }
+
+      - name: Version
+        run: |
+          ver="$(sh packaging/version.sh)"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            test "${GITHUB_REF_NAME#v}" = "$ver" || { echo "tag $GITHUB_REF_NAME but metadata.json says $ver"; exit 1; }
+          fi
+
   checks:
+    needs: gate
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
 
   rpm:
+    needs: gate
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -44,19 +77,6 @@ jobs:
         run: dnf install -y --setopt=install_weak_deps=False rpm-build git gh glib2 gjs python3
 
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
-        with:
-          fetch-depth: 0   # main's history, for the check below
-
-      - name: Only from main
-        # Only main may ship. A hand-started run tags and publishes whatever it runs on,
-        # so it must run on main; a pushed v* tag must point at a commit that is on main.
-        run: |
-          git config --global --add safe.directory "$PWD"
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$GITHUB_REF" != refs/heads/main ]; then
-            echo "Run the release from main, not $GITHUB_REF"
-            exit 1
-          fi
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "$GITHUB_SHA ($GITHUB_REF) is not on main"; exit 1; }
 
       - name: Version
         id: version
@@ -64,15 +84,13 @@ jobs:
           ver="$(sh packaging/version.sh)"
           spec="$(rpmspec -q --qf '%{version}\n' --srpm packaging/trayicons.spec)"
           test "$ver" = "$spec" || { echo "metadata.json says $ver but the spec says $spec"; exit 1; }
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
-            test "${GITHUB_REF_NAME#v}" = "$ver" || { echo "tag $GITHUB_REF_NAME but metadata.json says $ver"; exit 1; }
-          fi
           echo "VER=$ver" >> "$GITHUB_ENV"
           echo "version=$ver" >> "$GITHUB_OUTPUT"
 
       - name: Build
         # The checks run in the spec's %check, on the same files it packages.
         run: |
+          git config --global --add safe.directory "$PWD"
           mkdir -p ~/rpmbuild/SOURCES out
           git archive --format=tar.gz --prefix="trayicons-$VER/" -o ~/rpmbuild/SOURCES/"trayicons-$VER.tar.gz" HEAD
           rpmbuild -bb packaging/trayicons.spec
@@ -93,6 +111,7 @@ jobs:
   # The Ubuntu package, built once and installed on Ubuntu 26.04 to prove its dependencies
   # resolve there.
   deb:
+    needs: gate
     runs-on: ubuntu-latest
     timeout-minutes: 20
     container: ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db  # pinned; bump on purpose
@@ -142,6 +161,7 @@ jobs:
 
   # The Arch package, built with makepkg and installed on Arch the same way.
   arch:
+    needs: gate
     runs-on: ubuntu-latest
     timeout-minutes: 20
     container: archlinux@sha256:375a401bb3c6376b37f40b6dfa25067db37ec78d0b7af67ae6315f43a0184a9d  # pinned; bump on purpose
@@ -180,7 +200,7 @@ jobs:
   # The last step: needs everything above. Puts the packages together, records where they
   # came from, and makes the draft release.
   release:
-    needs: [checks, rpm, deb, arch]
+    needs: [gate, checks, rpm, deb, arch]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

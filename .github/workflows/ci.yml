@@ -8,6 +8,8 @@ on:
     paths:
       - "trayicons@djshiye.github.io/**"
       - "eslint.config.mjs"
+      - "package.json"
+      - "package-lock.json"
       - "packaging/**"
       - ".github/workflows/ci.yml"
   push:
@@ -15,6 +17,8 @@ on:
     paths:
       - "trayicons@djshiye.github.io/**"
       - "eslint.config.mjs"
+      - "package.json"
+      - "package-lock.json"
       - "packaging/**"
       - ".github/workflows/ci.yml"
   workflow_call:
@@ -23,10 +27,11 @@ permissions:
   contents: read
 
 # A newer push to a pull request replaces the run before it. Nothing else is cancelled: not a
-# push to main, and never the run a release calls. (A called workflow's group differs from its
-# caller's.)
+# push to main, and never the run a release calls. The workflow name is in the group because a
+# called workflow sees the caller's github.workflow ("Release"), so a release's checks never
+# share a group with the push CI of the same ref.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -39,7 +44,10 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
 
       - name: ESLint
-        run: npx --yes eslint@9.17.0 trayicons@djshiye.github.io
+        # eslint comes from package-lock.json (exact versions and hashes), with no install scripts.
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx --no-install eslint trayicons@djshiye.github.io
 
       - name: Schema compiles
         run: |

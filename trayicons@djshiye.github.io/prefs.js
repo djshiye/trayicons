@@ -64,6 +64,18 @@ function sortEntries(entries, order) {
     return sorted.concat([...byKey.values()]);
 }
 
+// Every settings handler made here, so they can all be disconnected when
+// the window closes (the settings object outlives the window).
+const _handlers = [];
+function connectSetting(settings, signal, fn) {
+    _handlers.push([settings, settings.connect(signal, fn)]);
+}
+
+function disconnectSettings() {
+    for (const [settings, id] of _handlers.splice(0))
+        settings.disconnect(id);
+}
+
 // Link a ComboRow to a string-choice key. choices = [[value, label], ...]
 function bindChoice(settings, row, key, choices) {
     const values = choices.map(c => c[0]);
@@ -81,7 +93,7 @@ function bindChoice(settings, row, key, choices) {
         if (value !== undefined && settings.get_string(key) !== value)
             settings.set_string(key, value);
     });
-    settings.connect(`changed::${key}`, sync);
+    connectSetting(settings, `changed::${key}`, sync);
 }
 
 function addComboRow(settings, group, title, key, choices, subtitle = '') {
@@ -155,7 +167,7 @@ function addScaleRow(settings, group, title, key, min, max) {
         if (settings.get_int(key) !== v)
             settings.set_int(key, v);
     });
-    settings.connect(`changed::${key}`, sync);
+    connectSetting(settings, `changed::${key}`, sync);
 
     showValue();
     row.add_suffix(scale);
@@ -261,6 +273,8 @@ function buildIconsPage(settings) {
             return;
         }
 
+        const display = Gdk.Display.get_default();
+        const iconTheme = display ? Gtk.IconTheme.get_for_display(display) : null;
         entries.forEach((entry, index) => {
             const row = new Adw.ActionRow({
                 title: entry.title,
@@ -268,8 +282,13 @@ function buildIconsPage(settings) {
                 use_markup: false,
             });
 
+            // Icons that only the app ships (in its own folder) are not in
+            // the icon theme; show a plain app icon instead of a broken one.
+            // GTK also tries the "-symbolic" variant of a name, so do we.
+            const known = iconTheme?.has_icon(entry.iconName) ||
+                iconTheme?.has_icon(`${entry.iconName}-symbolic`);
             row.add_prefix(new Gtk.Image({
-                icon_name: entry.iconName,
+                icon_name: known ? entry.iconName : FALLBACK_ICON,
                 pixel_size: 24,
             }));
 
@@ -337,7 +356,7 @@ function buildIconsPage(settings) {
     };
 
     for (const key of ['known-icons', 'icon-order', 'hidden-icons', 'collapsed-icons'])
-        settings.connect(`changed::${key}`, scheduleRebuild);
+        connectSetting(settings, `changed::${key}`, scheduleRebuild);
 
     rebuild();
     page._cancelRebuild = () => {
@@ -544,6 +563,7 @@ export default class TrayIconsPreferences extends ExtensionPreferences {
 
         window.connect('close-request', () => {
             iconsPage._cancelRebuild?.();
+            disconnectSettings();
             if (styled) {
                 const display = Gdk.Display.get_default();
                 if (display)

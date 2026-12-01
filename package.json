@@ -1,0 +1,8 @@
+{
+  "name": "trayicons-dev",
+  "private": true,
+  "description": "Development tools for Tray Icons (the linter). Not part of the extension.",
+  "devDependencies": {
+    "eslint": "9.17.0"
+  }
+}

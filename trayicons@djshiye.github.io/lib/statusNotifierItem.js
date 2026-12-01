@@ -5,6 +5,11 @@
 // Gio.DBusProxy: many tray apps never emit PropertiesChanged, so a proxy's
 // property cache would go stale. Instead we listen for the item's New*
 // signals and re-read the properties, coalescing bursts into a single call.
+//
+// Replies are read lazily and type-checked value by value: nothing an app
+// sends is converted to JavaScript wholesale, so a malformed reply can't
+// crash the shell. Reads are also rate-limited, and an app whose replies are
+// huge is read less and less often, so it can't keep the shell busy.
 
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -15,12 +20,143 @@ import {EventEmitter} from 'resource:///org/gnome/shell/misc/signals.js';
 import {ITEM_INTERFACE, ITEM_PROPERTIES} from './interfaces.js';
 import {
     LIMITS, Debouncer, cleanString, stripMarkup, isObjectPath, isIconName,
-    isImagePath, isUnknownMethod, isPeerGone, debug,
+    isImagePath, isUnknownMethod, isPeerGone, debug, warn,
 } from './util.js';
 
 // Electron and Chromium give every app the same generic Id, so the Id alone
 // can't tell two apps apart (or keep their order and visibility settings).
 const GENERIC_ID_RE = /^(chrome_status_icon_\d+|electron.*|qt_?tray.*|tray_?icon.*|\d+)$/i;
+// Well-known names that embed a process id change on every launch.
+const PID_NAME_RE = /^org\.(kde|freedesktop)\.StatusNotifierItem-\d+-\d+$/;
+
+const MAX_STRING_BYTES = 64 * 1024;
+const MAX_PROPERTIES = 64;
+const MAX_KEY_BYTES = 64;               // property names are short words
+const MAX_INTROSPECT_BYTES = 16 * 1024; // a tray item's XML is a few KiB
+
+// How often an app can make us read its properties. GetAll is never started
+// sooner than MIN_FETCH_INTERVAL_MS after the last one. An app whose reply
+// breaks the bounds (over MAX_REPLY_BYTES, too many entries, a huge key) is
+// read BACKOFF_MS later instead, doubling while it keeps it up. Real items,
+// even with 256x256 pixmaps in several sizes, stay far below MAX_REPLY_BYTES.
+const MIN_FETCH_INTERVAL_MS = 250;
+const MAX_REPLY_BYTES = 2 * 1024 * 1024;
+const BACKOFF_MS = 10 * 1000;
+const MAX_BACKOFF_MS = 60 * 1000;
+// NewStatus carries its value: apply the latest one after this short pause.
+const STATUS_DELAY_MS = 100;
+
+// Errors that mean the item's object is no longer there: the app unexported
+// it (GDBus and libdbus answer UnknownMethod for an unknown path), or the
+// connection is gone. A timeout or an app error is not one of them.
+const GONE_ERRORS = new Set([
+    'org.freedesktop.DBus.Error.UnknownObject',
+    'org.freedesktop.DBus.Error.UnknownInterface',
+    'org.freedesktop.DBus.Error.UnknownMethod',
+    'org.freedesktop.DBus.Error.ServiceUnknown',
+    'org.freedesktop.DBus.Error.NameHasNoOwner',
+]);
+
+function isObjectGone(e) {
+    if (!(e instanceof GLib.Error) || !Gio.DBusError.is_remote_error(e))
+        return false;
+    return GONE_ERRORS.has(Gio.DBusError.get_remote_error(e));
+}
+
+const T = {
+    s: new GLib.VariantType('s'),
+    o: new GLib.VariantType('o'),
+    b: new GLib.VariantType('b'),
+    pixmaps: new GLib.VariantType('a(iiay)'),
+    tooltip: new GLib.VariantType('(sa(iiay)ss)'),
+};
+
+const WANTED = new Set(ITEM_PROPERTIES);
+const PIXMAP_PROPS = new Set(['IconPixmap', 'AttentionIconPixmap', 'OverlayIconPixmap']);
+
+function readString(v) {
+    if (!v.is_of_type(T.s) && !v.is_of_type(T.o))
+        return '';
+    if (v.get_size() > MAX_STRING_BYTES)
+        return '';
+    return v.unpack();
+}
+
+/** a(iiay) -> [[w, h, GLib.Bytes]], only well-formed and reasonably sized. */
+function readPixmaps(v) {
+    if (!v.is_of_type(T.pixmaps))
+        return [];
+    const out = [];
+    const n = Math.min(v.n_children(), LIMITS.MAX_PIXMAPS);
+    for (let i = 0; i < n; i++) {
+        const px = v.get_child_value(i);
+        const w = px.get_child_value(0).get_int32();
+        const h = px.get_child_value(1).get_int32();
+        if (w <= 0 || h <= 0 || w > LIMITS.MAX_PIXMAP_SIDE || h > LIMITS.MAX_PIXMAP_SIDE)
+            continue;
+        const data = px.get_child_value(2);
+        if (data.n_children() !== w * h * 4)
+            continue;
+        out.push([w, h, data.get_data_as_bytes()]);
+    }
+    return out;
+}
+
+function readProperty(name, v) {
+    if (PIXMAP_PROPS.has(name))
+        return readPixmaps(v);
+    switch (name) {
+    case 'ToolTip':
+        // (icon name, icon pixmaps, title, text): the pixmaps are never read.
+        if (!v.is_of_type(T.tooltip))
+            return null;
+        return {
+            title: readString(v.get_child_value(2)),
+            text: readString(v.get_child_value(3)),
+        };
+    case 'ItemIsMenu':
+        return v.is_of_type(T.b) ? v.get_boolean() : false;
+    default:
+        return readString(v);
+    }
+}
+
+/**
+ * Read the properties we use from an a{sv}, bounded and type-checked.
+ * Returns [properties, whether the dict broke the bounds].
+ */
+function readProperties(dict) {
+    const out = {};
+    const total = dict.n_children();
+    let abusive = total > MAX_PROPERTIES;
+    const n = Math.min(total, MAX_PROPERTIES);
+    for (let i = 0; i < n; i++) {
+        const entry = dict.get_child_value(i);
+        // Check a key's size before turning it into a JS string.
+        const key = entry.get_child_value(0);
+        if (key.get_size() > MAX_KEY_BYTES) {
+            abusive = true;
+            continue;
+        }
+        const name = key.unpack();
+        if (WANTED.has(name))
+            out[name] = readProperty(name, entry.get_child_value(1).get_variant());
+    }
+    return [out, abusive];
+}
+
+/** How long an error's message is: for D-Bus errors, the app wrote it. */
+function errorSize(e) {
+    const m = e?.message;
+    return typeof m === 'string' ? m.length : 0;
+}
+
+function pixmapsEqual(a, b) {
+    if (a.length !== b.length)
+        return false;
+    return a.every(([w, h, bytes], i) =>
+        w === b[i][0] && h === b[i][1] && bytes.equal(b[i][2]));
+}
 
 /**
  * Convert the spec's ARGB32 (network byte order) pixmaps into a GdkPixbuf,
@@ -30,25 +166,12 @@ export function pixmapsToPixbuf(pixmaps, wanted) {
     if (!Array.isArray(pixmaps) || pixmaps.length === 0)
         return null;
 
-    const valid = [];
-    for (const entry of pixmaps.slice(0, LIMITS.MAX_PIXMAPS)) {
-        if (!Array.isArray(entry) || entry.length !== 3)
-            continue;
-        const [w, h, data] = entry;
-        if (!Number.isInteger(w) || !Number.isInteger(h) || w <= 0 || h <= 0 ||
-            w > LIMITS.MAX_PIXMAP_SIDE || h > LIMITS.MAX_PIXMAP_SIDE)
-            continue;
-        if (!(data instanceof Uint8Array) || data.length !== w * h * 4)
-            continue;
-        valid.push({w, h, data});
-    }
-    if (valid.length === 0)
+    const sorted = [...pixmaps].sort((a, b) => a[0] - b[0]);
+    const [w, h, bytes] = sorted.find(p => p[0] >= wanted) ?? sorted[sorted.length - 1];
+    const data = bytes.toArray();
+    if (data.length !== w * h * 4)
         return null;
 
-    valid.sort((a, b) => a.w - b.w);
-    const best = valid.find(p => p.w >= wanted) ?? valid[valid.length - 1];
-
-    const {w, h, data} = best;
     const rgba = new Uint8Array(data.length);
     for (let i = 0; i < data.length; i += 4) {
         rgba[i] = data[i + 1];     // R
@@ -60,30 +183,49 @@ export function pixmapsToPixbuf(pixmaps, wanted) {
         GdkPixbuf.Colorspace.RGB, true, 8, w, h, w * 4);
 }
 
-function unpackPixmaps(value) {
-    // a(iiay) -> [[w, h, Uint8Array], ...]
-    return Array.isArray(value) ? value : [];
-}
-
 /**
  * Signals:
  *   'changed' (what: 'icon'|'title'|'status'|'tooltip'|'menu')
+ *   'gone' ()  the app removed the item but may still be on the bus;
+ *              emitted at most once, never after destroy()
  *   'destroy'
  */
 export class StatusNotifierItem extends EventEmitter {
-    constructor(connection, busName, objectPath, registeredName) {
+    /**
+     * @param {Gio.DBusConnection} connection
+     * @param {string} busName  the app's unique bus name, e.g. ":1.42"
+     * @param {string} objectPath
+     * @param {string} registeredName  the name the app registered with
+     * @param {?object} app  the Shell.App (with a .desktop file) running this
+     *   item, if known
+     */
+    constructor(connection, busName, objectPath, registeredName, app = null) {
         super();
         this._conn = connection;
-        this.busName = busName;            // unique name, e.g. ":1.42"
+        this.busName = busName;
         this.objectPath = objectPath;
-        this.registeredName = registeredName; // well-known name if the app used one
+        this.registeredName = registeredName;
+        this.app = app;
+        this.key = '';
+        // Set by the watcher: who the item counts against (see _tooMany).
+        this.pid = null;
+        this.appId = null;
         this.props = {};
-        this._serial = 0;
+        this._raw = {};             // the properties as last read, unchecked
         this._destroyed = false;
         this._activateUnsupported = false;
         this._tokenUnsupported = false;
-        this._pendingChanges = new Set();
+        this._objectGone = false;   // a read found the object missing
+        this._goneEmitted = false;
+        this._refreshing = false;
+        this._refreshAgain = false;
         this._refresher = new Debouncer(60, () => this._refresh());
+        this._nextFetch = 0;        // monotonic time (us) the next read may start
+        this._fetchTimerId = 0;
+        this._backoffMs = 0;
+        this._warnedAbuse = false;
+        this._newStatus = null;
+        this._statusDebouncer = new Debouncer(STATUS_DELAY_MS, () => this._applyNewStatus());
 
         this._signalId = this._conn.signal_subscribe(busName, ITEM_INTERFACE,
             null, objectPath, null, Gio.DBusSignalFlags.NONE,
@@ -91,28 +233,35 @@ export class StatusNotifierItem extends EventEmitter {
         this._propsSignalId = this._conn.signal_subscribe(busName,
             'org.freedesktop.DBus.Properties', 'PropertiesChanged', objectPath,
             ITEM_INTERFACE, Gio.DBusSignalFlags.NONE,
-            () => this._queue('icon', 'title', 'status', 'tooltip', 'menu'));
+            () => this._refresher.schedule());
     }
 
     get uniqueKey() {
         return `${this.busName}${this.objectPath}`;
     }
 
-    /** Stable key used for ordering and visibility settings. */
-    get key() {
-        const id = this.props.Id;
-        const title = this.props.Title;
+    /**
+     * The key for ordering and visibility settings, chosen once when the item
+     * appears so it stays the same while the app runs and across restarts.
+     */
+    baseKey() {
+        const {Id: id, Title: title} = this.props;
         if (id && !GENERIC_ID_RE.test(id))
             return id;
+        const appId = this.app?.get_id?.();
+        if (appId)
+            return appId.replace(/\.desktop$/, '');
         if (title)
             return title;
-        if (this.registeredName && !this.registeredName.startsWith(':'))
-            return this.registeredName;
+        const name = this.registeredName;
+        if (name && !name.startsWith(':') && !PID_NAME_RE.test(name))
+            return name;
         return id || this.uniqueKey;
     }
 
     get title() {
-        return this.props.Title || this.props.ToolTip?.title || this.props.Id || '';
+        return this.props.Title || this.props.ToolTip?.title ||
+            this.app?.get_name?.() || this.props.Id || '';
     }
 
     get status() {
@@ -140,10 +289,50 @@ export class StatusNotifierItem extends EventEmitter {
 
     /** Load all properties once. Rejects if the item is unusable. */
     async init() {
-        const props = await this._fetchAll();
-        if (!props)
-            throw new Error(`no StatusNotifierItem at ${this.uniqueKey}`);
-        this._applyProps(props);
+        // This counts as a read too: a signal meanwhile waits for it.
+        this._refreshing = true;
+        try {
+            const [raw, tokens] = await Promise.all([this._fetchAll(), this._acceptsTokens()]);
+            if (!raw)
+                throw new Error(`no StatusNotifierItem at ${this.uniqueKey}`);
+            this._tokenUnsupported = !tokens;
+            this._applyProps(raw);
+        } finally {
+            this._readDone();
+        }
+    }
+
+    /**
+     * False only when the app's own description of the item interface lacks
+     * ProvideXdgActivationToken. Chromium and Electron implement the method
+     * but don't answer Introspect, so a failed or unhelpful probe proves
+     * nothing; provideActivationToken() learns from an UnknownMethod reply.
+     */
+    async _acceptsTokens() {
+        try {
+            const reply = await this._call('org.freedesktop.DBus.Introspectable',
+                'Introspect', null, '(s)');
+            // Parsing is done on the main thread: never parse anything big.
+            const v = reply.get_child_value(0);
+            if (v.get_size() > MAX_INTROSPECT_BYTES)
+                return true;
+            const iface = Gio.DBusNodeInfo.new_for_xml(v.unpack()).lookup_interface(ITEM_INTERFACE);
+            return iface ? !!iface.lookup_method('ProvideXdgActivationToken') : true;
+        } catch {
+            return true;
+        }
+    }
+
+    /**
+     * The app registered this item again: read it afresh, and forget what
+     * failed calls taught us, since they may have hit the removed object.
+     */
+    reload() {
+        if (this._destroyed)
+            return;
+        this._activateUnsupported = false;
+        this._tokenUnsupported = false;
+        this._refresher.schedule();
     }
 
     _call(iface, method, params, replyType = null, timeout = LIMITS.DBUS_TIMEOUT_MS) {
@@ -161,124 +350,208 @@ export class StatusNotifierItem extends EventEmitter {
         });
     }
 
+    /**
+     * Read every property. Returns null when there is nothing to apply: the
+     * app is gone, or not one property could be read.
+     */
     async _fetchAll() {
+        this._nextFetch = GLib.get_monotonic_time() + MIN_FETCH_INTERVAL_MS * 1000;
         try {
             const reply = await this._call('org.freedesktop.DBus.Properties', 'GetAll',
                 new GLib.Variant('(s)', [ITEM_INTERFACE]), '(a{sv})');
-            return reply.recursiveUnpack()[0];
+            const [raw, broken] = readProperties(reply.get_child_value(0));
+            this._noteReply(broken || reply.get_size() > MAX_REPLY_BYTES);
+            return raw;
         } catch (e) {
-            if (isPeerGone(e))
+            if (this._destroyed)
                 return null;
+            // An error's message is app text too, and can be just as big.
+            if (errorSize(e) > MAX_REPLY_BYTES) {
+                this._noteReply(true);
+                return null;
+            }
+            // The object or its app is gone: there is nothing to fall back to.
+            if (isPeerGone(e)) {
+                this._objectGone ||= isObjectGone(e);
+                return null;
+            }
             // Some apps fail GetAll because one getter is broken; read one by one.
             debug(`GetAll failed for ${this.uniqueKey}, falling back`, e.message);
         }
 
-        const props = {};
+        // A property that fails to load (a timeout, say) keeps its last
+        // value: an empty Menu would close the menu the user has open.
+        const raw = {...this._raw};
+        let loaded = 0, bytes = 0, gone = 0;
         await Promise.all(ITEM_PROPERTIES.map(async name => {
             try {
                 const r = await this._call('org.freedesktop.DBus.Properties', 'Get',
                     new GLib.Variant('(ss)', [ITEM_INTERFACE, name]), '(v)');
-                props[name] = r.recursiveUnpack()[0];
-            } catch {
+                bytes += r.get_size();
+                raw[name] = readProperty(name, r.get_child_value(0).get_variant());
+                loaded++;
+            } catch (e) {
                 // Optional property: ignore.
+                bytes += errorSize(e);
+                if (isObjectGone(e))
+                    gone++;
             }
         }));
-        return Object.keys(props).length > 0 ? props : null;
+        // Not one property, and every call said there is no such object.
+        if (!this._destroyed && gone === ITEM_PROPERTIES.length)
+            this._objectGone = true;
+        // Only an answer ends a back-off; a failure leaves it as it is.
+        if (bytes > MAX_REPLY_BYTES || loaded > 0)
+            this._noteReply(bytes > MAX_REPLY_BYTES);
+        return loaded > 0 ? raw : null;
+    }
+
+    /** Read less often from an app whose replies break the bounds. */
+    _noteReply(abusive) {
+        if (!abusive) {
+            this._backoffMs = 0;
+            return;
+        }
+        this._backoffMs = this._backoffMs
+            ? Math.min(this._backoffMs * 2, MAX_BACKOFF_MS) : BACKOFF_MS;
+        this._nextFetch = GLib.get_monotonic_time() + this._backoffMs * 1000;
+        if (!this._warnedAbuse && !this._destroyed) {
+            this._warnedAbuse = true;
+            warn(`${this.key || this.uniqueKey} sends oversized properties; ` +
+                'reading them less often');
+        }
     }
 
     _applyProps(raw) {
+        this._raw = raw;
         const p = {};
-        p.Id = cleanString(raw.Id, 128);
-        p.Title = cleanString(raw.Title);
-        p.Category = cleanString(raw.Category, 32);
+        p.Id = cleanString(raw.Id ?? '', 128);
+        p.Title = cleanString(raw.Title ?? '');
+        p.Category = cleanString(raw.Category ?? '', 32);
         p.Status = ['Active', 'Passive', 'NeedsAttention'].includes(raw.Status)
             ? raw.Status : 'Active';
 
-        p.IconThemePath = typeof raw.IconThemePath === 'string' &&
-            raw.IconThemePath.startsWith('/') && !raw.IconThemePath.split('/').includes('..')
-            ? raw.IconThemePath.slice(0, 1024) : '';
+        const themePath = raw.IconThemePath ?? '';
+        p.IconThemePath = themePath.startsWith('/') && themePath.length <= 1024 &&
+            !themePath.split('/').includes('..') ? themePath : '';
 
         for (const n of ['IconName', 'AttentionIconName', 'OverlayIconName']) {
             const v = raw[n];
             p[n] = isIconName(v) || isImagePath(v) ? v : '';
         }
-        for (const n of ['IconPixmap', 'AttentionIconPixmap', 'OverlayIconPixmap'])
-            p[n] = unpackPixmaps(raw[n]);
+        for (const n of PIXMAP_PROPS)
+            p[n] = Array.isArray(raw[n]) ? raw[n] : [];
 
-        // ToolTip: (sa(iiay)ss) = icon name, icon pixmaps, title, text
-        const tt = raw.ToolTip;
-        p.ToolTip = Array.isArray(tt) && tt.length === 4
-            ? {title: stripMarkup(tt[2]), text: stripMarkup(tt[3])}
+        p.ToolTip = raw.ToolTip
+            ? {title: stripMarkup(raw.ToolTip.title), text: stripMarkup(raw.ToolTip.text)}
             : null;
-
         p.ItemIsMenu = raw.ItemIsMenu === true;
         p.Menu = isObjectPath(raw.Menu) ? raw.Menu : '';
 
         const old = this.props;
         this.props = p;
-        this._serial++;
         return old;
     }
 
     _onSignal(signal, params) {
         if (this._destroyed)
             return;
-        switch (signal) {
-        case 'NewIcon':
-        case 'NewAttentionIcon':
-        case 'NewOverlayIcon':
-        case 'NewIconThemePath':
-            this._queue('icon');
-            break;
-        case 'NewTitle':
-            this._queue('title');
-            break;
-        case 'NewToolTip':
-            this._queue('tooltip');
-            break;
-        case 'NewMenu':
-            this._queue('menu');
-            break;
-        case 'NewStatus': {
-            // The new status travels with the signal: apply it right away.
-            const [status] = params.deepUnpack();
-            if (['Active', 'Passive', 'NeedsAttention'].includes(status) &&
-                status !== this.props.Status) {
-                this.props.Status = status;
-                this.emit('changed', 'status');
+        if (signal === 'NewStatus') {
+            // The new status travels with the signal. Keep the latest and
+            // apply it shortly (the timer is not pushed back by later
+            // signals), so an app flipping it can't make us redraw each time.
+            const status = params.n_children() > 0 ? readString(params.get_child_value(0)) : '';
+            if (['Active', 'Passive', 'NeedsAttention'].includes(status)) {
+                this._newStatus = status;
+                if (!this._statusDebouncer.pending)
+                    this._statusDebouncer.schedule();
             }
-            this._queue('status');
-            break;
+            return;
         }
-        }
+        if (signal.startsWith('New'))
+            this._refresher.schedule();
     }
 
-    _queue(...what) {
-        what.forEach(w => this._pendingChanges.add(w));
-        this._refresher.schedule();
+    _applyNewStatus() {
+        const status = this._newStatus;
+        this._newStatus = null;
+        if (this._destroyed || !status || status === this.props.Status)
+            return;
+        this.props.Status = status;
+        this._raw.Status = status;
+        this.emit('changed', 'status');
     }
 
     async _refresh() {
-        const changes = new Set(this._pendingChanges);
-        this._pendingChanges.clear();
-        const raw = await this._fetchAll();
-        if (this._destroyed || !raw)
+        if (this._destroyed)
             return;
-        const old = this._applyProps(raw);
+        // One read at a time: a flood of signals can't pile up calls.
+        if (this._refreshing) {
+            this._refreshAgain = true;
+            return;
+        }
+        // And not too often. A read already booked will see the latest state.
+        if (this._fetchTimerId)
+            return;
+        const wait = this._nextFetch - GLib.get_monotonic_time();
+        if (wait > 0) {
+            this._fetchTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT,
+                Math.ceil(wait / 1000), () => {
+                    this._fetchTimerId = 0;
+                    this._refresh();
+                    return GLib.SOURCE_REMOVE;
+                });
+            return;
+        }
 
-        // Only tell listeners about what actually changed.
-        const iconKeys = ['IconName', 'IconPixmap', 'AttentionIconName', 'AttentionIconPixmap',
-            'OverlayIconName', 'OverlayIconPixmap', 'IconThemePath'];
-        if (iconKeys.some(k => old[k] !== this.props[k]))
-            changes.add('icon');
-        if (old.Title !== this.props.Title || old.Id !== this.props.Id)
-            changes.add('title');
-        if (old.Status !== this.props.Status)
-            changes.add('status');
-        if (old.Menu !== this.props.Menu)
-            changes.add('menu');
-        for (const what of changes)
-            this.emit('changed', what);
+        this._refreshing = true;
+        try {
+            const raw = await this._fetchAll();
+            if (this._destroyed)
+                return;
+            if (this._objectGone) {
+                // Let the watcher drop it; it may come back by registering again.
+                if (!this._goneEmitted) {
+                    this._goneEmitted = true;
+                    this.emit('gone');
+                }
+                return;
+            }
+            if (!raw)
+                return;
+            const old = this._applyProps(raw);
+            for (const what of this._diff(old, this.props))
+                this.emit('changed', what);
+        } finally {
+            this._readDone();
+        }
+    }
+
+    /** A read has ended: start the one asked for meanwhile, if any. */
+    _readDone() {
+        this._refreshing = false;
+        if (this._refreshAgain && !this._destroyed) {
+            this._refreshAgain = false;
+            this._refresher.schedule();
+        }
+    }
+
+    /** What really changed between two property sets. */
+    _diff(a, b) {
+        const changes = [];
+        const iconNames = ['IconName', 'AttentionIconName', 'OverlayIconName', 'IconThemePath'];
+        if (iconNames.some(k => a[k] !== b[k]) ||
+            [...PIXMAP_PROPS].some(k => !pixmapsEqual(a[k] ?? [], b[k] ?? [])))
+            changes.push('icon');
+        if (a.Title !== b.Title || a.Id !== b.Id)
+            changes.push('title');
+        if (a.Status !== b.Status)
+            changes.push('status');
+        if (a.ToolTip?.title !== b.ToolTip?.title || a.ToolTip?.text !== b.ToolTip?.text)
+            changes.push('tooltip');
+        if (a.Menu !== b.Menu || a.ItemIsMenu !== b.ItemIsMenu)
+            changes.push('menu');
+        return changes;
     }
 
     // ---- Actions -------------------------------------------------------
@@ -289,6 +562,11 @@ export class StatusNotifierItem extends EventEmitter {
                 debug(`${method} failed for ${this.key}:`, e.message);
             throw e;
         });
+    }
+
+    /** False once we know the app ignores activation tokens. */
+    get wantsActivationToken() {
+        return !this._tokenUnsupported;
     }
 
     /** Hand the app an XDG activation token so it may raise its window on Wayland. */
@@ -310,6 +588,9 @@ export class StatusNotifierItem extends EventEmitter {
             await this._fire('Activate', new GLib.Variant('(ii)', [x, y]));
             return true;
         } catch (e) {
+            // The item may have been unexported: a read will tell.
+            if (isObjectGone(e))
+                this._refresher.schedule();
             if (isUnknownMethod(e)) {
                 this._activateUnsupported = true;
                 return false;
@@ -335,9 +616,12 @@ export class StatusNotifierItem extends EventEmitter {
             return;
         this._destroyed = true;
         this._refresher.cancel();
+        this._statusDebouncer.cancel();
+        if (this._fetchTimerId)
+            GLib.source_remove(this._fetchTimerId);
+        this._fetchTimerId = 0;
         this._conn.signal_unsubscribe(this._signalId);
         this._conn.signal_unsubscribe(this._propsSignalId);
         this.emit('destroy');
     }
 }
-

@@ -126,6 +126,12 @@
       <description>Each entry is a JSON object: {"key": string, "title": string, "iconName": string, "active": bool}.</description>
     </key>
 
+    <key name="replaced-trays" type="as">
+      <default>[]</default>
+      <summary>Other tray extensions that trayicons-enable turned off</summary>
+      <description>Used by trayicons-enable: the UUIDs it added to disabled-extensions, so that trayicons-enable --remove can turn them back on. Not meant to be edited.</description>
+    </key>
+
     <key name="debug-logging" type="b">
       <default>false</default>
       <summary>Write extra diagnostics to the system journal</summary>

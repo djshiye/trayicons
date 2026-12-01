@@ -19,8 +19,12 @@ record                   publishes the release
   waits for all of them), attaches them to a **draft** GitHub release with their `SHA256SUMS`,
   and records a **build provenance attestation** for each package: a statement, signed through
   GitHub's Sigstore service with a certificate that only this workflow run can get, saying
-  "release.yml built this file from commit X". The release is a draft so that nobody can
-  install the unsigned packages from the release page: it is public only once they are signed.
+  "release.yml built this file from commit X". The files attached to the release are these
+  unsigned CI builds, and they stay unsigned, also after the release is public. Only
+  `dnf-repo.tar.gz` (uploaded by `trayicons-sign`) and the repositories on the website are signed. Do not
+  install the files from the release page; [INSTALL.md](INSTALL.md) installs the signed packages from the
+  website and checks them. The release is a draft until the signing is done, so it is public only
+  once the signed repository exists.
   The tag is made by the workflow before the draft, so publishing the draft later starts no
   second workflow run.
 - **`trayicons-sign`** (`packaging/trayicons-sign`), run on Dino's PC, checks before it

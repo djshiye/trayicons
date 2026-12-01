@@ -6,9 +6,11 @@
 #
 # 1. the new package on a clean system, a check of what it installed, then remove;
 # 2. the previous release's package, then the upgrade to the new one.
-# The older package comes from the release's own assets, checked against that release's
-# SHA256SUMS. The upgrade step is skipped, and says so, when there is no earlier release
-# (the first one); a package that can't be fetched or doesn't match fails.
+# The older package is taken from the signed dnf-repo.tar.gz of the latest earlier release
+# (published, not a prerelease, version below this one) and installed only after rpmkeys
+# verifies its signature against packaging/RPM-GPG-KEY-trayicons in a private rpm root. The
+# upgrade step is skipped, and says so, when there is no earlier signed release (the first
+# one); a bundle that can't be fetched or a signature that doesn't verify fails.
 set -euo pipefail
 out="$(realpath "$1")" ver="$2" repo="$3"
 case "$ver" in *[!0-9.]*|'') echo "bad version: $ver" >&2; exit 1 ;; esac
@@ -56,20 +58,41 @@ dnf_remove trayicons
 gone
 
 say "upgrade from the previous release"
-prev="$(gh api "repos/$repo/releases" --jq '[.[] | select(.draft == false) | .tag_name] | map(select(test("^v[0-9]"))) | .[]' 2>/dev/null | sort -rV | grep -vx "v$ver" | head -1 || true)"
-if [ -z "$prev" ]; then
-    echo "no earlier release: upgrade step skipped"
+# The old package is only trusted after its signature is checked. It comes from the signed
+# dnf-repo.tar.gz of an earlier published release (never from the loose release assets, which
+# anyone with write access can swap), and is checked against the key in this checkout, in a
+# private rpm root that trusts nothing else.
+older() { [ "$1" != "$ver" ] && [ "$(printf '%s\n%s\n' "$1" "$ver" | sort -V | head -1)" = "$1" ]; }
+tags="$(gh api "repos/$repo/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')"
+bundle=""
+for t in $(printf '%s\n' "$tags" | grep -E '^v[0-9]+(\.[0-9]+)*$' | sort -rV); do
+    older "${t#v}" || continue
+    if gh api "repos/$repo/releases/tags/$t" --jq '.assets[].name' | grep -qx dnf-repo.tar.gz; then
+        prev="$t"; mkdir "$work/prev"
+        gh release download "$prev" --repo "$repo" -p dnf-repo.tar.gz -D "$work/prev"
+        bundle="$work/prev/dnf-repo.tar.gz"
+        break
+    fi
+done
+if [ -z "$bundle" ]; then
+    echo "no earlier signed release: upgrade step skipped (this is the first release)"
 else
-    d="$work/$prev"; mkdir -p "$d"
-    for n in SHA256SUMS trayicons.noarch.rpm; do
-        id="$(gh api "repos/$repo/releases/tags/$prev" --jq ".assets[] | select(.name == \"$n\") | .id")"
-        [ -n "$id" ] || { echo "$prev has no $n" >&2; exit 1; }
-        gh api -H 'Accept: application/octet-stream' "repos/$repo/releases/assets/$id" > "$d/$n"
-    done
-    (cd "$d" && grep ' trayicons.noarch.rpm$' SHA256SUMS | sha256sum --quiet -c -) || { echo "$prev package does not match its SHA256SUMS" >&2; exit 1; }
-    # No signature check here: the package is unsigned until Dino's PC signs it, and this test
-    # is about the files. The repository workflow checks every signature before it publishes.
-    dnf_install "$d/trayicons.noarch.rpm"
+    names="$(tar -tzf "$bundle")"
+    # Only plain files and folders under rpms/, apt/ and arch/, with plain names (as repo.yml checks).
+    ! printf '%s\n' "$names" | grep -Evx 'rpms/?|rpms/repodata/?|rpms/[A-Za-z0-9._+~^-]+\.rpm|rpms/repodata/[A-Za-z0-9._-]+|apt/?|apt/[A-Za-z0-9._+~-]+|arch/?|arch/[A-Za-z0-9._+~-]+' >/dev/null \
+        || { echo "$prev's signed repository has unexpected files in it" >&2; exit 1; }
+    mkdir "$work/x" "$work/rpmroot"
+    tar -xzf "$bundle" -C "$work/x" --no-same-owner --no-same-permissions rpms
+    old="$(ls "$work"/x/rpms/trayicons-"${prev#v}"-*.noarch.rpm 2>/dev/null | head -1 || true)"
+    [ -n "$old" ] || { echo "$prev's signed repository has no trayicons ${prev#v} package" >&2; exit 1; }
+    key="$(dirname "$(realpath "$0")")/RPM-GPG-KEY-trayicons"
+    rpmkeys --root "$work/rpmroot" --import "$key"
+    rpmkeys --root "$work/rpmroot" --define '_pkgverify_level all' --checksig "$old" \
+        || { echo "$prev package is not signed by the Tray Icons key: stopping" >&2; exit 1; }
+    [ "$(rpm -qp --nosignature --qf '%{name} %{version}' "$old")" = "trayicons ${prev#v}" ] \
+        || { echo "$prev package is not trayicons ${prev#v}" >&2; exit 1; }
+    cp "$old" "$work/old.noarch.rpm"
+    dnf_install "$work/old.noarch.rpm"
     dnf_install "$new"
     installed_ok
     [ "$(rpm -q --qf '%{version}' trayicons)" = "$ver" ]

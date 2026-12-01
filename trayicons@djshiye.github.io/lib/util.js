@@ -18,7 +18,7 @@ export const LIMITS = Object.freeze({
 const BUS_NAME_RE = /^(:[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+|[A-Za-z_-][A-Za-z0-9_-]*(\.[A-Za-z_-][A-Za-z0-9_-]*)+)$/;
 const OBJECT_PATH_RE = /^\/([A-Za-z0-9_]+(\/[A-Za-z0-9_]+)*)?$/;
 const ICON_NAME_RE = /^[A-Za-z0-9_.+@-]{1,255}$/;
-const IMAGE_PATH_RE = /^\/[^\0]*\.(png|svg|svgz|xpm|jpg|jpeg)$/i;
+const IMAGE_PATH_RE = /^\/[^\0]*\.(png|svg)$/i;
 
 export function isBusName(s) {
     return typeof s === 'string' && s.length <= 255 && BUS_NAME_RE.test(s);

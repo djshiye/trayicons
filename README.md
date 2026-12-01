@@ -94,13 +94,18 @@ trayicons-enable
 ```
 
 Log out and back in. Your tray icons are in the top bar. `trayicons-enable` also turns off the
-AppIndicator extension if you had it, because only one tray can run at a time.
+AppIndicator extension if it was on, because only one tray can run at a time.
 
 - **Settings:** open the **Extensions** app and click the gear next to Tray Icons, or run
   `gnome-extensions prefs trayicons@djshiye.github.io`.
 - **Update:** your normal system update (`sudo dnf upgrade`, `sudo apt upgrade`, `sudo pacman -Syu`),
   then log out and back in.
-- **Uninstall:** `trayicons-enable --remove`, then remove the `trayicons` package.
+- **Uninstall:** `trayicons-enable --remove` (it turns AppIndicator back on if it turned it off), then
+  remove the `trayicons` package. Optional, to drop the signing key too (skip it if you also have
+  Fedora Glass, which shares the key): on Fedora `sudo rpm -e $(rpm -q gpg-pubkey | grep f56a7252)`.
+  On Arch, first remove the `[trayicons]` entry from `/etc/pacman.conf`, then the key; with the key
+  gone and the entry still there, `sudo pacman -Syu` fails. The commands are in
+  [docs/INSTALL.md](docs/INSTALL.md#uninstall).
 
 The install blocks only trust the signing key with the fingerprint
 `D49A 3081 6825 7FDB F9D5 AE14 BD1A C1C6 F56A 7252`. More detail, and how to install without a
