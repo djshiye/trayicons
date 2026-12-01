@@ -3,6 +3,7 @@
 // chosen order, with an optional overflow drawer for less important icons.
 
 import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
 
@@ -18,6 +19,19 @@ import {Debouncer, cleanString, isIconName, debug, warn} from './util.js';
 
 const MAX_KNOWN_ICONS = 100;
 const MAX_ARRIVALS = 256;
+
+// The icon the settings window shows for an app. Its installed launcher's
+// icon is best: Electron apps (Slack, Teams) name their tray image after a
+// temporary file, and Qt apps (Zoom) send pixels with no name at all.
+function settingsIconName(item) {
+    const icon = item.app?.get_app_info?.()?.get_icon?.();
+    const names = icon instanceof Gio.ThemedIcon ? icon.get_names() : [];
+    const fromApp = names.find(n => isIconName(n));
+    if (fromApp)
+        return fromApp;
+    const own = item.props?.IconName;
+    return isIconName(own) ? own : '';
+}
 
 export class Tray {
     constructor(settings, watcher) {
@@ -342,11 +356,10 @@ export class Tray {
         }
         for (const b of this._buttons.values()) {
             const key = cleanString(b.trayKey, 128);
-            const iconName = b.item.props?.IconName;
             entries.set(key, {
                 key,
                 title: cleanString(b.item.title, 128),
-                iconName: isIconName(iconName) ? iconName : '',
+                iconName: settingsIconName(b.item),
                 active: !allInactive,
                 rank: rank(b.trayKey),
             });

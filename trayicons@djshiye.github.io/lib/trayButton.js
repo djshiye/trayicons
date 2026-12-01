@@ -516,8 +516,8 @@ export const TrayButton = GObject.registerClass({
         // not the theme's: load app images for that, again when it changes.
         this._icon.connect('resource-scale-changed', () => this.updateIcon());
 
-        this._desaturate = new Clutter.DesaturateEffect({factor: 1.0});
-        this._brightness = new Clutter.BrightnessContrastEffect();
+        this._desaturate = new Clutter.DesaturateEffect({factor: 1.0, enabled: false});
+        this._brightness = new Clutter.BrightnessContrastEffect({enabled: false});
         this._icon.add_effect_with_name('trayicons-desaturate', this._desaturate);
         this._icon.add_effect_with_name('trayicons-brightness', this._brightness);
 
@@ -899,8 +899,8 @@ class LegacyTrayButton extends TrayButtonBase {
         this.add_child(this._bin);
         this._bin.set_child(trayIcon);
 
-        this._brightness = new Clutter.BrightnessContrastEffect();
-        this._desaturate = new Clutter.DesaturateEffect({factor: 1.0});
+        this._brightness = new Clutter.BrightnessContrastEffect({enabled: false});
+        this._desaturate = new Clutter.DesaturateEffect({factor: 1.0, enabled: false});
         this._bin.add_effect(this._desaturate);
         this._bin.add_effect(this._brightness);
 

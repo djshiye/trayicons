@@ -179,8 +179,16 @@ export function pixmapsToPixbuf(pixmaps, wanted) {
         rgba[i + 2] = data[i + 3]; // B
         rgba[i + 3] = data[i];     // A
     }
-    return GdkPixbuf.Pixbuf.new_from_bytes(new GLib.Bytes(rgba),
+    const pixbuf = GdkPixbuf.Pixbuf.new_from_bytes(new GLib.Bytes(rgba),
         GdkPixbuf.Colorspace.RGB, true, 8, w, h, w * 4);
+    // Some apps only send one large image: shrink it here, once, rather
+    // than keep a big texture for a small icon.
+    if (wanted > 0 && Math.max(w, h) > wanted) {
+        const k = wanted / Math.max(w, h);
+        return pixbuf.scale_simple(Math.max(1, Math.round(w * k)),
+            Math.max(1, Math.round(h * k)), GdkPixbuf.InterpType.BILINEAR);
+    }
+    return pixbuf;
 }
 
 /**

@@ -7,7 +7,7 @@ import GLib from 'gi://GLib';
 export const LIMITS = Object.freeze({
     MAX_ITEMS: 64,            // tray items accepted at once
     MAX_STRING: 512,          // characters kept from any app-provided string
-    MAX_PIXMAP_SIDE: 256,     // largest icon pixmap side we accept
+    MAX_PIXMAP_SIDE: 512,     // largest icon pixmap side we accept (1 MiB of pixels)
     MAX_PIXMAPS: 16,          // pixmaps considered per icon
     MAX_MENU_ITEMS: 500,      // dbusmenu entries rendered per menu
     MAX_MENU_DEPTH: 6,        // nested submenu depth
