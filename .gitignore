@@ -1,0 +1,8 @@
+# Build output and local test files
+*.rpm
+*.deb
+*.pkg.tar.*
+/build/
+/dist/
+node_modules/
+gschemas.compiled
