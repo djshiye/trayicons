@@ -177,7 +177,7 @@ jobs:
           chown -R builder "$PWD"
           ver="$(sh packaging/version.sh)"
           su builder -c "git config --global --add safe.directory '$PWD' && sh packaging/arch/build-pkg.sh '$ver' out"
-          test "$(python3 -I packaging/repo_index.py pkg-info out/trayicons-"$ver"-1-any.pkg.tar.xz)" = "trayicons $ver"
+          test "$(python3 -I packaging/repo_index.py pkg-info out/trayicons-"$ver"-1-any.pkg.tar.xz)" = "trayicons $ver-1"
       - name: Installs on Arch
         run: |
           ver="$(sh packaging/version.sh)"
