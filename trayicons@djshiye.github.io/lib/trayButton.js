@@ -387,6 +387,16 @@ function tintEffectClass() {
     return _TintEffect;
 }
 
+/** True while the left mouse button is held down. */
+function primaryHeld() {
+    try {
+        const [, , mods] = global.get_pointer();
+        return (mods & Clutter.ModifierType.BUTTON1_MASK) !== 0;
+    } catch {
+        return false;
+    }
+}
+
 /** True while it is fine to show a menu or tooltip for `actor`. */
 function canInteract(actor) {
     return actor.mapped && !Main.sessionMode.isLocked;
@@ -531,7 +541,11 @@ export const TrayButton = GObject.registerClass({
         });
 
         this._cancellable = new Gio.Cancellable();
+        this._press = null;
+        this._dragHandler = null;
         this.connect('destroy', () => {
+            this.cancelPress();
+            this._dragHandler = null;
             this._cancellable.cancel();
             this._dbusMenu?.destroy();
             this._dbusMenu = null;
@@ -780,7 +794,7 @@ export const TrayButton = GObject.registerClass({
             this._hideTooltip();
             const button = event.get_button();
             if (button === Clutter.BUTTON_PRIMARY)
-                this._primary();
+                this._pressPrimary(event);
             else if (button === Clutter.BUTTON_MIDDLE)
                 this._middle();
             else if (button === Clutter.BUTTON_SECONDARY)
@@ -789,12 +803,113 @@ export const TrayButton = GObject.registerClass({
         }
         if (type === Clutter.EventType.TOUCH_BEGIN) {
             this._hideTooltip();
-            this._primary();
+            this._pressPrimary(event);
             return Clutter.EVENT_STOP;
         }
+        if (this._press && this._pressEvent(event, type))
+            return Clutter.EVENT_STOP;
         if (type === Clutter.EventType.SCROLL)
             return this._scroll(event);
         return Clutter.EVENT_PROPAGATE;
+    }
+
+    // ---- Left click or drag -------------------------------------------
+    //
+    // A left press can start a click or a drag to another place in the top
+    // bar, so the click happens on release, once it is clear the icon was
+    // not moved. Right and middle clicks still act on press.
+
+    /** Set by the tray: receives dragBegin/dragMotion/dragEnd. */
+    set dragHandler(handler) {
+        this._dragHandler = handler;
+    }
+
+    _pressPrimary(event) {
+        if (this.menu.isOpen) {
+            this.menu.close();
+            return;
+        }
+        const touch = event.type() === Clutter.EventType.TOUCH_BEGIN;
+        // A press replayed after its button was let go (Spawn passes a
+        // click on): there is no release coming, so click now.
+        if (this._press || !this._dragHandler || (!touch && !primaryHeld())) {
+            if (!this._press)
+                this._primary();
+            return;
+        }
+        const [x, y] = event.get_coords();
+        this._press = {
+            x, y, touch,
+            sequence: touch ? event.get_event_sequence() : null,
+            dragging: false,
+            grab: null,
+        };
+        // Keep getting the pointer while it leaves the icon.
+        try {
+            this._press.grab = global.stage.grab(this);
+        } catch (e) {
+            debug('press grab failed', e.message);
+        }
+    }
+
+    // Returns true when the event belonged to the press in progress.
+    _pressEvent(event, type) {
+        const press = this._press;
+        const T = Clutter.EventType;
+        const ours = press.touch
+            ? (type === T.TOUCH_UPDATE || type === T.TOUCH_END || type === T.TOUCH_CANCEL) &&
+              event.get_event_sequence() === press.sequence
+            : type === T.MOTION ||
+              (type === T.BUTTON_RELEASE && event.get_button() === Clutter.BUTTON_PRIMARY);
+        if (type === T.KEY_PRESS && event.get_key_symbol() === Clutter.KEY_Escape) {
+            this.cancelPress();
+            return true;
+        }
+        if (!ours)
+            return false;
+
+        if (type === T.TOUCH_CANCEL) {
+            this.cancelPress();
+            return true;
+        }
+        const [x, y] = event.get_coords();
+        if (type === T.MOTION || type === T.TOUCH_UPDATE) {
+            if (!press.dragging) {
+                const threshold = St.Settings.get().drag_threshold ?? 8;
+                if (Math.hypot(x - press.x, y - press.y) < threshold)
+                    return true;
+                press.dragging = this._dragHandler?.dragBegin(this) ?? false;
+                if (!press.dragging) {
+                    // Not movable now (the tray says no): no click either.
+                    this._endPress();
+                    return true;
+                }
+            }
+            this._dragHandler.dragMotion(this, x);
+            return true;
+        }
+        // Released.
+        const dragged = press.dragging;
+        this._endPress();
+        if (dragged)
+            this._dragHandler?.dragEnd(this, true);
+        else
+            this._primary();
+        return true;
+    }
+
+    _endPress() {
+        const press = this._press;
+        this._press = null;
+        press?.grab?.dismiss();
+        return press;
+    }
+
+    /** Stops a press or drag in progress; a drag puts the icon back. */
+    cancelPress() {
+        const press = this._endPress();
+        if (press?.dragging)
+            this._dragHandler?.dragEnd(this, false);
     }
 
     async _primary() {

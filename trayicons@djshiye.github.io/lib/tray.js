@@ -4,6 +4,7 @@
 
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
+import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
 
@@ -19,6 +20,7 @@ import {Debouncer, cleanString, isIconName, debug, warn} from './util.js';
 
 const MAX_KNOWN_ICONS = 100;
 const MAX_ARRIVALS = 256;
+const MAX_ORDER = 256;
 
 // The icon the settings window shows for an app. Its installed launcher's
 // icon is best: Electron apps (Slack, Teams) name their tray image after a
@@ -33,6 +35,22 @@ function settingsIconName(item) {
     return isIconName(own) ? own : '';
 }
 
+// The hand-closed pointer while an icon is dragged. GNOME 50+ sets cursors
+// per actor (the icon holds the pointer grab); older versions on the display.
+function setDragCursor(actor, dragging) {
+    try {
+        if (typeof actor.set_cursor_type === 'function') {
+            actor.set_cursor_type(dragging ? Clutter.CursorType.GRABBING : Clutter.CursorType.INHERIT);
+        } else if (typeof global.display.set_cursor === 'function') {
+            global.display.set_cursor(dragging
+                ? Meta.Cursor.GRABBING ?? Meta.Cursor.DND_IN_DRAG
+                : Meta.Cursor.DEFAULT);
+        }
+    } catch (e) {
+        debug('drag cursor', e.message);
+    }
+}
+
 export class Tray {
     constructor(settings, watcher) {
         this._settings = settings;
@@ -42,6 +60,7 @@ export class Tray {
         this._seq = 0;
         this._roleSeq = 0;
         this._legacyManager = null;
+        this._drag = null; // {button, inDrawer, startKeys} while an icon is dragged
         this._knownWriter = new Debouncer(1500, () => this._writeKnownIcons());
 
         this._box = new St.BoxLayout({
@@ -135,8 +154,10 @@ export class Tray {
         // When unlocked: the panel re-adds its own indicators on every
         // session-mode change, which pushes our box to the start of its area.
         // Our handler runs after the panel's, so put the box back in place.
-        if (locked)
+        if (locked) {
+            this._drag?.button.cancelPress();
             this._forEach(b => b.menu?.close?.());
+        }
         else
             this._placeBox();
         this._box.visible = !locked;
@@ -190,6 +211,7 @@ export class Tray {
         if (this._buttons.has(item.uniqueKey))
             return;
         const button = new TrayButton(item, this._settings);
+        button.dragHandler = this;
         button.connect('tray-changed', (_b, what) => {
             if (what === 'title' || what === 'status')
                 this._layout();
@@ -294,8 +316,9 @@ export class Tray {
 
         // Another extension (a dock or panel manager) may have moved a button
         // elsewhere; only order the ones that are still ours.
+        // While an icon is dragged it is where the pointer put it.
         let index = 0;
-        for (const b of [this._drawer, ...drawerItems, ...mainItems]) {
+        for (const b of this._drag ? [] : [this._drawer, ...drawerItems, ...mainItems]) {
             if (b.container.get_parent() !== this._box)
                 continue;
             // Moving a child always removes, re-adds and relayouts it, even
@@ -322,6 +345,113 @@ export class Tray {
         this._drawerIcon.icon_name = expanded ? 'pan-end-symbolic' : 'pan-start-symbolic';
         this._drawer.accessible_name = expanded ? _('Hide extra tray icons') : _('Show more tray icons');
         this._knownWriter.schedule();
+    }
+
+    // ---- Dragging icons to a new place --------------------------------
+    //
+    // TrayButton tells us when a left press turns into a drag. The icon moves
+    // live among the icons of its own group (top bar or drawer); dropping it
+    // saves the new order in icon-order, so it stays across restarts.
+
+    /** The visible icons of one group, in top-bar order. */
+    _groupButtons(inDrawer) {
+        const collapsed = new Set(this._settings.get_strv('collapsed-icons'));
+        const kids = this._box.get_children();
+        return [...this._buttons.values()]
+            .filter(b => b.container.get_parent() === this._box && b.container.visible &&
+                collapsed.has(b.trayKey) === inDrawer)
+            .sort((a, b) => kids.indexOf(a.container) - kids.indexOf(b.container));
+    }
+
+    dragBegin(button) {
+        if (this._drag || !this._box || Main.sessionMode.isLocked ||
+            button.container.get_parent() !== this._box)
+            return false;
+        const inDrawer = this._settings.get_strv('collapsed-icons').includes(button.trayKey);
+        const group = this._groupButtons(inDrawer);
+        if (!group.includes(button))
+            return false;
+        this._drag = {button, inDrawer, startKeys: group.map(b => b.trayKey)};
+        button.menu?.close?.();
+        button.add_style_class_name('trayicons-dragging');
+        setDragCursor(button, true);
+        return true;
+    }
+
+    dragMotion(button, stageX) {
+        if (this._drag?.button !== button)
+            return;
+        const others = this._groupButtons(this._drag.inDrawer).filter(b => b !== button);
+        if (!others.length)
+            return;
+        const rtl = this._box.get_text_direction() === Clutter.TextDirection.RTL;
+        // How many icons the pointer has passed, in reading order.
+        let k = 0;
+        for (const b of others) {
+            const [bx] = b.container.get_transformed_position();
+            const [bw] = b.container.get_transformed_size();
+            const centre = bx + bw / 2;
+            if (rtl ? stageX < centre : stageX > centre)
+                k++;
+        }
+        const kids = this._box.get_children();
+        const cur = kids.indexOf(button.container);
+        let dest;
+        if (k < others.length) {
+            dest = kids.indexOf(others[k].container);
+            if (cur < dest)
+                dest--;
+        } else {
+            dest = kids.indexOf(others[others.length - 1].container);
+            if (cur > dest)
+                dest++;
+        }
+        if (cur >= 0 && dest !== cur)
+            this._box.set_child_at_index(button.container, dest);
+    }
+
+    dragEnd(button, commit) {
+        const drag = this._drag;
+        if (drag?.button !== button)
+            return;
+        this._drag = null;
+        button.remove_style_class_name('trayicons-dragging');
+        setDragCursor(button, false);
+        if (!this._box)
+            return;
+
+        const keys = this._groupButtons(drag.inDrawer).map(b => b.trayKey);
+        const at = keys.indexOf(button.trayKey);
+        if (!commit || at < 0 || JSON.stringify(keys) === JSON.stringify(drag.startKeys)) {
+            this._layout();
+            return;
+        }
+        // Every app's place, the ones not running too, with the dragged icon
+        // moved next to its new neighbour.
+        const order = this._fullOrder().filter(k => k !== button.trayKey);
+        let i = at + 1 < keys.length ? order.indexOf(keys[at + 1]) : order.indexOf(keys[at - 1]) + 1;
+        if (i < 0)
+            i = order.length;
+        order.splice(i, 0, button.trayKey);
+        const old = this._settings.get_strv('icon-order');
+        const next = order.slice(0, MAX_ORDER);
+        if (JSON.stringify(old) === JSON.stringify(next))
+            this._layout();
+        else
+            this._settings.set_strv('icon-order', next); // runs _layout
+    }
+
+    /** Every known icon key (running or not), in the current order. */
+    _fullOrder() {
+        const known = this._readKnownIcons().map(e => e.key);
+        const rank = this._ranker(known);
+        const keys = new Set([
+            ...this._settings.get_strv('icon-order'),
+            ...known,
+            ...[...this._buttons.values()].map(b => b.trayKey),
+        ]);
+        keys.delete('');
+        return [...keys].sort((a, b) => rank(a) - rank(b));
     }
 
     // ---- Known icons (for the preferences window) ----------------------
@@ -441,6 +571,8 @@ export class Tray {
     }
 
     destroy() {
+        this._drag?.button.cancelPress();
+        this._drag = null;
         // Save the order and titles once while the buttons are still here,
         // with nothing marked as running: the tray is off from now on.
         this._knownWriter.cancel();

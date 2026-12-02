@@ -83,5 +83,8 @@ test -x %{buildroot}%{_bindir}/trayicons-enable
 %{_licensedir}/%{name}
 
 %changelog
+* Wed Dec 02 2026 Dino Klisura <115914552+djshiye@users.noreply.github.com> - 1.1-1
+- Drag tray icons in the top bar to rearrange them; the order is remembered
+
 * Tue Dec 01 2026 Dino Klisura <115914552+djshiye@users.noreply.github.com> - 1.0-1
 - First release

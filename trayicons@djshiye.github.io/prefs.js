@@ -192,7 +192,7 @@ function buildIconsPage(settings) {
 
     const appsGroup = new Adw.PreferencesGroup({
         title: _('Tray apps'),
-        description: _('Icons in the drawer are tucked behind an arrow button in the top bar.'),
+        description: _('Drag icons in the top bar to rearrange them. Icons in the drawer are tucked behind an arrow button.'),
     });
     page.add(appsGroup);
 
