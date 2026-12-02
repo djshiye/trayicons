@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f4f2ff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0c0a1b" media="(prefers-color-scheme: dark)">
+<title>Tray Icons</title>
+<meta name="description" content="Every tray icon, tidy and in your control. A modern tray for GNOME. For Fedora, Ubuntu, Debian and Arch Linux.">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="sky" aria-hidden="true"></div>
+
+<a class="skip" href="#install">Skip to install</a>
+
+<header class="bar">
+  <nav class="glass bar-inner" aria-label="Main">
+    <a class="brand" href="#top"><img src="icon.svg" alt="" width="28" height="28"><span>Tray Icons</span></a>
+    <div class="links">
+      <a href="#features">Features</a>
+      <a href="#screenshots">Screenshots</a>
+      <a href="#install">Install</a>
+      <a class="gh" href="https://github.com/djshiye/trayicons" aria-label="Tray Icons on GitHub">
+        <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+        <span>GitHub</span>
+      </a>
+    </div>
+  </nav>
+</header>
+
+<main id="top">
+
+<section class="hero wrap">
+  <img class="hero-icon" src="icon.svg" alt="" width="96" height="96">
+  <h1>Every tray icon,<br><span class="shine">tidy and in your control.</span></h1>
+  <p class="lede">A modern tray for GNOME. Your app icons live in the top bar, in the order you choose, with the
+    ones you rarely need tucked into a drawer.</p>
+  <div class="cta">
+    <a class="btn primary" href="#install">Install</a>
+    <a class="btn" href="https://github.com/djshiye/trayicons">View on GitHub</a>
+  </div>
+  <ul class="chips" aria-label="Works on">
+    <li>Fedora</li>
+    <li>Ubuntu and Debian</li>
+    <li>Arch Linux</li>
+    <li>GNOME 46 and newer</li>
+  </ul>
+  <p class="meta">Version @VERSION@ · Free and open source (GPL-2.0-or-later)</p>
+</section>
+
+<section id="screenshots" class="wrap shots" aria-label="Screenshots">
+  <figure class="glass frame">
+    <img src="screenshots/panel.png" alt="The GNOME top bar with Tray Icons: app icons in a glass pill and an app menu open" width="560" height="400" loading="lazy">
+    <figcaption>In the top bar</figcaption>
+  </figure>
+  <figure class="glass frame">
+    <img src="screenshots/prefs.png" alt="The Tray Icons settings window: placement, hidden icons, order and drawer" width="640" height="720" loading="lazy">
+    <figcaption>Settings</figcaption>
+  </figure>
+</section>
+
+<section id="features" class="wrap section">
+  <h2>Small, quick and yours</h2>
+  <p class="sub">Tray Icons shows what your apps put in the tray, and gives you the say over where it goes.</p>
+  <div class="cards">
+    <article class="glass card">
+      <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="6" cy="12" r="2.5"/><circle cx="12" cy="12" r="2.5"/><circle cx="18" cy="12" r="2.5"/></svg></div>
+      <h3>Works with Fedora Glass and Spawn</h3>
+      <p>Made to sit beside them. Tray Icons takes the panel's own look, so it blends in with the glass top bar of Fedora Glass and the menu button of Spawn.</p>
+    </article>
+    <article class="glass card">
+      <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 6h18M3 12h12M3 18h7"/><path d="M18 15l3 3-3 3"/></svg></div>
+      <h3>Hide, reorder or tuck away</h3>
+      <p>Hide an icon you never use, drag the rest into your own order, or tuck some into a drawer that opens with one click.</p>
+    </article>
+    <article class="glass card">
+      <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="10" rx="5"/><path d="M8 19h8"/></svg></div>
+      <h3>Fits glass and blurred panels</h3>
+      <p>Icons keep their contrast and spacing on translucent, blurred and glass panels, in light and dark.</p>
+    </article>
+    <article class="glass card">
+      <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg></div>
+      <h3>Keeps icons through lock and restarts</h3>
+      <p>Lock the screen, restart an app or start your session again: your icons come back in the order you chose.</p>
+    </article>
+    <article class="glass card">
+      <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></div>
+      <h3>Legacy tray icons</h3>
+      <p>Older X11 apps that still use the classic system tray show up too, next to the modern ones.</p>
+    </article>
+    <article class="glass card">
+      <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 4.5-3.2 7.8-8 9-4.8-1.2-8-4.5-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg></div>
+      <h3>Private and safe</h3>
+      <p>It never runs commands for an app, and it ignores oversized data an app sends. Everything stays on your PC.</p>
+    </article>
+  </div>
+</section>
+
+<section id="install" class="wrap section">
+  <h2>Install</h2>
+  <p class="sub">Pick your Linux. Each one installs the same extension, and from then on your normal system update brings new versions.
+    The commands check the signing key's fingerprint and refuse any other key.</p>
+  <div class="install">
+    <article class="glass os">
+      <h3>Fedora</h3>
+      <p>Updates: <code>sudo dnf upgrade</code></p>
+<pre><code>k=$(mktemp) &amp;&amp; curl -fsSLo "$k" https://djshiye.github.io/trayicons/RPM-GPG-KEY-trayicons &amp;&amp;
+{ [ "$(gpg --show-keys --with-colons "$k" | awk -F: '$1 == "pub" { getline; print $10 }')" = D49A308168257FDBF9D5AE14BD1AC1C6F56A7252 ] || { echo "Stopped: not the Tray Icons key."; false; }; } &amp;&amp;
+sudo install -Dm644 "$k" /etc/pki/rpm-gpg/RPM-GPG-KEY-trayicons &amp;&amp; sudo rpm --import "$k" &amp;&amp;
+printf '[trayicons-setup]\nname=Tray Icons\nbaseurl=https://djshiye.github.io/trayicons/rpms/\nincludepkgs=trayicons\ngpgcheck=1\nrepo_gpgcheck=1\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-trayicons\nmetadata_expire=1h\n' | sudo tee /etc/yum.repos.d/trayicons-setup.repo &gt;/dev/null &amp;&amp;
+sudo dnf install trayicons
+sudo rm -f /etc/yum.repos.d/trayicons-setup.repo</code></pre>
+    </article>
+    <article class="glass os">
+      <h3>Ubuntu and Debian</h3>
+      <p>Updates: <code>sudo apt update &amp;&amp; sudo apt upgrade</code></p>
+<pre><code>k=$(mktemp) &amp;&amp; wget -qO "$k" https://djshiye.github.io/trayicons/RPM-GPG-KEY-trayicons &amp;&amp;
+{ [ "$(gpg --show-keys --with-colons "$k" | awk -F: '$1 == "pub" { getline; print $10 }')" = D49A308168257FDBF9D5AE14BD1AC1C6F56A7252 ] || { echo "Stopped: not the Tray Icons key."; false; }; } &amp;&amp;
+sudo install -Dm644 "$k" /usr/share/keyrings/trayicons.asc &amp;&amp;
+printf 'Types: deb\nURIs: https://djshiye.github.io/trayicons/apt/\nSuites: ./\nSigned-By: /usr/share/keyrings/trayicons.asc\n' | sudo tee /etc/apt/sources.list.d/trayicons-setup.sources &gt;/dev/null &amp;&amp;
+sudo apt update &amp;&amp; sudo apt install trayicons
+sudo rm -f /etc/apt/sources.list.d/trayicons-setup.sources</code></pre>
+    </article>
+    <article class="glass os">
+      <h3>Arch Linux</h3>
+      <p>Updates: <code>sudo pacman -Syu</code></p>
+<pre><code>k=$(mktemp) &amp;&amp; curl -fsSLo "$k" https://djshiye.github.io/trayicons/RPM-GPG-KEY-trayicons &amp;&amp;
+{ [ "$(gpg --show-keys --with-colons "$k" | awk -F: '$1 == "pub" { getline; print $10 }')" = D49A308168257FDBF9D5AE14BD1AC1C6F56A7252 ] || { echo "Stopped: not the Tray Icons key."; false; }; } &amp;&amp;
+sudo pacman-key --add "$k" &amp;&amp;
+sudo pacman-key --lsign-key D49A308168257FDBF9D5AE14BD1AC1C6F56A7252 &amp;&amp;
+{ grep -q '^\[trayicons\]' /etc/pacman.conf || printf '\n[trayicons]\nSigLevel = Required DatabaseRequired\nServer = https://djshiye.github.io/trayicons/arch\n' | sudo tee -a /etc/pacman.conf &gt;/dev/null; } &amp;&amp;
+sudo pacman -Syu trayicons</code></pre>
+    </article>
+  </div>
+  <ol class="glass steps">
+    <li>Run <code>trayicons-enable</code> as yourself (not with <code>sudo</code>).</li>
+    <li>Log out and back in. The tray appears in the top bar.</li>
+    <li>Open the settings with <code>gnome-extensions prefs trayicons@djshiye.github.io</code>.</li>
+  </ol>
+  <p class="note">Every package and repository index is signed with the maintainer's own OpenPGP key,
+    fingerprint <code>D49A 3081 6825 7FDB F9D5 AE14 BD1A C1C6 F56A 7252</code>.
+    More on <a href="https://github.com/djshiye/trayicons/blob/main/docs/INSTALL.md">installing, updating and removing</a>
+    and on <a href="https://github.com/djshiye/trayicons/blob/main/docs/SIGNING.md">how the signing works</a>.</p>
+</section>
+
+</main>
+
+<footer class="wrap">
+  <p>Tray Icons @VERSION@ · <a href="https://github.com/djshiye/trayicons">Source on GitHub</a> ·
+    <a href="https://github.com/djshiye/trayicons/releases">Releases</a> ·
+    <a href="https://github.com/djshiye/trayicons/blob/main/docs/INSTALL.md">Docs</a></p>
+</footer>
+
+</body>
+</html>

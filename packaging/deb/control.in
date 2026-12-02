@@ -1,0 +1,15 @@
+Package: trayicons
+Version: @VERSION@
+Architecture: all
+Maintainer: Dino Klisura <115914552+djshiye@users.noreply.github.com>
+Installed-Size: @SIZE@
+Depends: gnome-shell (>= 46), libglib2.0-bin, gjs
+Section: gnome
+Priority: optional
+Homepage: https://github.com/djshiye/trayicons
+Description: A modern, fast tray for GNOME Shell
+ Shows the status icons of your apps (StatusNotifierItem / AppIndicator) and
+ legacy tray icons in the GNOME top bar. Hide icons, put them in your own
+ order or tuck them into an overflow drawer. Fits translucent and blurred
+ panels. Turn it on with the trayicons-enable command, then log out and back
+ in.

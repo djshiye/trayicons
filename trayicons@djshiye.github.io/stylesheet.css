@@ -1,0 +1,33 @@
+/* Tray Icons — kept minimal so it inherits the user's shell theme. */
+
+.trayicons-box {
+  spacing: 0;
+}
+
+/* Soft translucent pill: blends with blurred / transparent panels. */
+.trayicons-box.trayicons-glass {
+  background-color: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 999px;
+  margin: 3px 2px;
+  padding: 0 4px;
+}
+
+.trayicons-button .system-status-icon {
+  padding: 0;
+}
+
+/* Warm glow behind apps that need attention. */
+.trayicons-button.trayicons-attention {
+  background-color: rgba(246, 211, 45, 0.28);
+}
+
+.trayicons-drawer .system-status-icon {
+  icon-size: 12px;
+  opacity: 0.75;
+}
+
+.trayicons-tooltip {
+  max-width: 360px;
+  text-align: center;
+}

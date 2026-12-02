@@ -1,0 +1,21 @@
+{
+  "uuid": "trayicons@djshiye.github.io",
+  "name": "Tray Icons",
+  "description": "A modern, fast tray for GNOME. Shows app status icons (StatusNotifierItem / AppIndicator) and legacy tray icons in the top bar, with per-icon hide, reorder and an overflow drawer, plus styling that fits translucent and blurred panels.",
+  "url": "https://github.com/djshiye/trayicons",
+  "settings-schema": "org.gnome.shell.extensions.trayicons",
+  "gettext-domain": "trayicons",
+  "shell-version": [
+    "46",
+    "47",
+    "48",
+    "49",
+    "50",
+    "51"
+  ],
+  "version-name": "1.0",
+  "session-modes": [
+    "user",
+    "unlock-dialog"
+  ]
+}

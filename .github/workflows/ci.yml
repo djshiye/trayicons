@@ -1,0 +1,79 @@
+# Cheap checks for the extension, on pull requests and pushes to main that touch it, and as
+# the first gate of the Release workflow (which calls this file). One small job on
+# ubuntu-latest: no matrix, no containers.
+name: CI
+
+on:
+  pull_request:
+    paths:
+      - "trayicons@djshiye.github.io/**"
+      - "eslint.config.mjs"
+      - "package.json"
+      - "package-lock.json"
+      - "packaging/**"
+      - ".github/workflows/ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "trayicons@djshiye.github.io/**"
+      - "eslint.config.mjs"
+      - "package.json"
+      - "package-lock.json"
+      - "packaging/**"
+      - ".github/workflows/ci.yml"
+  workflow_call:
+
+permissions:
+  contents: read
+
+# A newer push to a pull request replaces the run before it. Nothing else is cancelled: not a
+# push to main, and never the run a release calls. The workflow name is in the group because a
+# called workflow sees the caller's github.workflow ("Release"), so a release's checks never
+# share a group with the push CI of the same ref.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1 (first with SHA-256 repository support: v6.0.3)
+
+      - name: ESLint
+        # eslint comes from package-lock.json (exact versions and hashes), with no install scripts.
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx --no-install eslint trayicons@djshiye.github.io
+
+      - name: Schema compiles
+        run: |
+          command -v glib-compile-schemas >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq libglib2.0-bin; }
+          glib-compile-schemas --strict --dry-run trayicons@djshiye.github.io/schemas
+
+      - name: metadata.json is valid
+        run: |
+          python3 - <<'PY'
+          import json, re, sys
+          d = "trayicons@djshiye.github.io"
+          m = json.load(open(f"{d}/metadata.json"))
+          for k in ("uuid", "name", "description", "shell-version", "version-name", "settings-schema"):
+              assert k in m, f"metadata.json has no {k}"
+          assert m["uuid"] == d, "uuid must match the folder name"
+          assert re.fullmatch(r"[0-9]+(\.[0-9]+)*", m["version-name"]), "version-name must be digits and dots (it is the package version)"
+          print("version", m["version-name"], "for GNOME", ", ".join(m["shell-version"]))
+          PY
+
+      - name: Packaging scripts parse, and the signer carries the same repo_index.py
+        run: |
+          for f in packaging/*.sh packaging/trayicons-sign packaging/deb/*.sh packaging/deb/postinst packaging/deb/postrm packaging/arch/*.sh packaging/arch/PKGBUILD; do bash -n "$f"; done
+          python3 -m py_compile packaging/repo_index.py
+          python3 - <<'PY'
+          s = open("packaging/trayicons-sign").read()
+          a = s.index("<<'REPO_INDEX_EOF'\n") + len("<<'REPO_INDEX_EOF'\n")
+          b = s.index("REPO_INDEX_EOF\n)")
+          assert s[a:b] == open("packaging/repo_index.py").read(), "packaging/trayicons-sign carries a different repo_index.py"
+          PY

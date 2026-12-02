@@ -1,0 +1,92 @@
+#!/usr/bin/gjs -m
+// trayicons-enable: turn the Tray Icons extension on for the current user, before the next login.
+//
+// `gnome-extensions enable` asks the RUNNING shell, which only learns about a system-wide extension
+// when it starts, so right after `dnf install` it answers "does not exist". This adds the UUID to the
+// org.gnome.shell `enabled-extensions` list instead (keeping every other entry, never duplicating) and
+// takes it off `disabled-extensions`. The shell loads it at the next login; if it already knows the
+// extension (an upgrade) it enables it at once.
+//
+// Only one tray can own the StatusNotifierWatcher name, so enabling also turns off the AppIndicator
+// extension (the upstream one and Ubuntu's copy) if it is on, and remembers it in the
+// `replaced-trays` key of the Tray Icons schema. --remove turns back on what it remembered.
+// The upstream one is on only when it is in `enabled-extensions`. Ubuntu's copy is on through the
+// session mode when it is installed, so adding it to `disabled-extensions` is what turns it off,
+// and removing it from there turns it on.
+//
+//   trayicons-enable             enable
+//   trayicons-enable --remove    take Tray Icons off the enabled list again
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+import System from 'system';
+
+const {programArgs} = System;
+
+const UUID = 'trayicons@djshiye.github.io';
+const UBUNTU_TRAY = 'ubuntu-appindicators@ubuntu.com';
+const OTHER_TRAYS = ['appindicatorsupport@rgcjonas.gmail.com', UBUNTU_TRAY];
+const remove = programArgs.includes('--remove');
+
+if (programArgs.some(a => a !== '--remove')) {
+    printerr('usage: trayicons-enable [--remove]');
+    System.exit(2);
+}
+
+// Under sudo this would change root's settings, not yours.
+if (GLib.getenv('SUDO_USER'))
+    printerr('Note: you ran this with sudo, so it changes the settings of root. Run it as yourself, without sudo.');
+
+const settings = new Gio.Settings({schema_id: 'org.gnome.shell'});
+const enabled = settings.get_strv('enabled-extensions');
+const disabled = settings.get_strv('disabled-extensions');
+
+// Our own schema is there when the package is installed. Without it we keep working, just
+// without remembering what we turned off.
+const SCHEMA = 'org.gnome.shell.extensions.trayicons';
+const schemaSource = Gio.SettingsSchemaSource.get_default();
+const own = schemaSource?.lookup(SCHEMA, true) ? new Gio.Settings({schema_id: SCHEMA}) : null;
+
+// Installed for this user or for the system. GNOME Shell looks in every XDG system data dir;
+// the two usual ones are added in case this terminal has a different XDG_DATA_DIRS.
+const isInstalled = uuid => [
+    GLib.get_user_data_dir(), ...GLib.get_system_data_dirs(), '/usr/local/share', '/usr/share',
+].some(d => GLib.file_test(GLib.build_filenamev([d, 'gnome-shell', 'extensions', uuid]), GLib.FileTest.IS_DIR));
+
+if (remove) {
+    // Turn back on what we turned off. Without the schema we know nothing, so only Ubuntu's
+    // copy is turned back on, and only if it is installed.
+    const remembered = own ? own.get_strv('replaced-trays').filter(u => OTHER_TRAYS.includes(u)) :
+        [UBUNTU_TRAY].filter(u => isInstalled(u) && disabled.includes(u));
+    // Ubuntu's copy is on through the session mode; the others go back on the enabled list.
+    const back = remembered.filter(u => u !== UBUNTU_TRAY && u !== UUID);
+    settings.set_strv('enabled-extensions', [...enabled.filter(u => u !== UUID), ...back.filter(u => !enabled.includes(u))]);
+    print(`${UUID} removed from enabled-extensions.`);
+    if (remembered.length > 0) {
+        if (remembered.some(u => disabled.includes(u)))
+            settings.set_strv('disabled-extensions', disabled.filter(u => !remembered.includes(u)));
+        print('Turned the AppIndicator extension back on.');
+    }
+    own?.set_strv('replaced-trays', []);
+} else {
+    // Only touch trays that are on now: the upstream one when it is on the enabled list (even if
+    // we can't find its folder), Ubuntu's copy when it is installed. A tray the user turned off
+    // (in disabled-extensions) or never turned on is left alone, so --remove won't turn it on.
+    const isOn = u => !disabled.includes(u) &&
+        (enabled.includes(u) || (u === UBUNTU_TRAY && isInstalled(u)));
+    const turnedOff = OTHER_TRAYS.filter(isOn);
+    // Take off the enabled list only what we turn off, so --remove can put it back. Ubuntu's copy
+    // stays there: disabled-extensions wins, and --remove does not add it back.
+    const offList = turnedOff.filter(u => u !== UBUNTU_TRAY);
+    settings.set_strv('enabled-extensions',
+        [...enabled.filter(u => !offList.includes(u)), ...enabled.includes(UUID) ? [] : [UUID]]);
+    settings.set_strv('disabled-extensions', [...disabled.filter(u => u !== UUID), ...turnedOff]);
+    if (own) {
+        // Keep what an earlier run remembered; a second run finds them already off.
+        const before = own.get_strv('replaced-trays').filter(u => OTHER_TRAYS.includes(u));
+        own.set_strv('replaced-trays', [...new Set([...before, ...turnedOff])]);
+    }
+    if (turnedOff.length > 0)
+        print('Turned off the AppIndicator extension: Tray Icons replaces it.');
+    print(`${UUID} will be enabled. Log out and back in to start it.`);
+}
+Gio.Settings.sync();
