@@ -325,7 +325,8 @@ tag_commit() {
     obj="$(gh api "repos/$REPO/git/ref/tags/$1" --jq '.object.type + " " + .object.sha' 2>/dev/null)" || return 1
     for _ in 1 2 3; do
         read -r type sha <<<"$obj"
-        [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+        # SHA-1 (40) or SHA-256 (64) repositories; this one is SHA-256.
+        [[ "$sha" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 1
         if [ "$type" = commit ]; then echo "$sha"; return 0; fi
         [ "$type" = tag ] || return 1
         obj="$(gh api "repos/$REPO/git/tags/$sha" --jq '.object.type + " " + .object.sha' 2>/dev/null)" || return 1
