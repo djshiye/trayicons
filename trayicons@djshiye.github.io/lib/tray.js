@@ -155,7 +155,7 @@ export class Tray {
         // session-mode change, which pushes our box to the start of its area.
         // Our handler runs after the panel's, so put the box back in place.
         if (locked) {
-            this._drag?.button.cancelPress();
+            this._forEach(b => b.cancelPress?.());
             this._forEach(b => b.menu?.close?.());
         }
         else
@@ -445,10 +445,14 @@ export class Tray {
     _fullOrder() {
         const known = this._readKnownIcons().map(e => e.key);
         const rank = this._ranker(known);
+        const live = [...this._buttons.values()].map(b => b.trayKey);
+        // Only apps still listed or running: forgotten keys would otherwise
+        // pile up until a new place no longer fits under MAX_ORDER.
+        const wanted = new Set([...known, ...live]);
         const keys = new Set([
-            ...this._settings.get_strv('icon-order'),
+            ...this._settings.get_strv('icon-order').filter(k => wanted.has(k)),
             ...known,
-            ...[...this._buttons.values()].map(b => b.trayKey),
+            ...live,
         ]);
         keys.delete('');
         return [...keys].sort((a, b) => rank(a) - rank(b));

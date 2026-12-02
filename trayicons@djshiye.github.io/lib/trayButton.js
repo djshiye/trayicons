@@ -397,6 +397,18 @@ function primaryHeld() {
     }
 }
 
+/** True when two touch events belong to the same finger. GJS wraps each
+ * ClutterEventSequence in a new object, so compare their slots. */
+function sameSequence(a, b) {
+    if (!a || !b)
+        return false;
+    try {
+        return a.get_slot() === b.get_slot();
+    } catch {
+        return a === b;
+    }
+}
+
 /** True while it is fine to show a menu or tooltip for `actor`. */
 function canInteract(actor) {
     return actor.mapped && !Main.sessionMode.isLocked;
@@ -536,8 +548,11 @@ export const TrayButton = GObject.registerClass({
             this);
 
         this.menu.connect('open-state-changed', (_m, open) => {
-            if (open)
+            if (open) {
                 this._hideTooltip();
+                // The menu takes the pointer: no click or drag follows.
+                this.cancelPress();
+            }
         });
 
         this._cancellable = new Gio.Cancellable();
@@ -792,6 +807,9 @@ export const TrayButton = GObject.registerClass({
         const type = event.type();
         if (type === Clutter.EventType.BUTTON_PRESS) {
             this._hideTooltip();
+            // A press while one is in progress: its release went to someone
+            // else (a menu, the lock screen). Start over, without the grab.
+            this.cancelPress();
             const button = event.get_button();
             if (button === Clutter.BUTTON_PRIMARY)
                 this._pressPrimary(event);
@@ -803,6 +821,7 @@ export const TrayButton = GObject.registerClass({
         }
         if (type === Clutter.EventType.TOUCH_BEGIN) {
             this._hideTooltip();
+            this.cancelPress();
             this._pressPrimary(event);
             return Clutter.EVENT_STOP;
         }
@@ -832,9 +851,8 @@ export const TrayButton = GObject.registerClass({
         const touch = event.type() === Clutter.EventType.TOUCH_BEGIN;
         // A press replayed after its button was let go (Spawn passes a
         // click on): there is no release coming, so click now.
-        if (this._press || !this._dragHandler || (!touch && !primaryHeld())) {
-            if (!this._press)
-                this._primary();
+        if (!this._dragHandler || (!touch && !primaryHeld())) {
+            this._primary();
             return;
         }
         const [x, y] = event.get_coords();
@@ -846,7 +864,15 @@ export const TrayButton = GObject.registerClass({
         };
         // Keep getting the pointer while it leaves the icon.
         try {
-            this._press.grab = global.stage.grab(this);
+            const grab = global.stage.grab(this);
+            this._press.grab = grab;
+            // Something above us took the input (a modal dialog): give up.
+            if ('revoked' in grab) {
+                grab.connect('notify::revoked', () => {
+                    if (grab.revoked && this._press?.grab === grab)
+                        this.cancelPress();
+                });
+            }
         } catch (e) {
             debug('press grab failed', e.message);
         }
@@ -858,7 +884,7 @@ export const TrayButton = GObject.registerClass({
         const T = Clutter.EventType;
         const ours = press.touch
             ? (type === T.TOUCH_UPDATE || type === T.TOUCH_END || type === T.TOUCH_CANCEL) &&
-              event.get_event_sequence() === press.sequence
+              sameSequence(event.get_event_sequence(), press.sequence)
             : type === T.MOTION ||
               (type === T.BUTTON_RELEASE && event.get_button() === Clutter.BUTTON_PRIMARY);
         if (type === T.KEY_PRESS && event.get_key_symbol() === Clutter.KEY_Escape) {
@@ -868,7 +894,9 @@ export const TrayButton = GObject.registerClass({
         if (!ours)
             return false;
 
-        if (type === T.TOUCH_CANCEL) {
+        if (type === T.TOUCH_CANCEL ||
+            (type === T.MOTION && (event.get_state() & Clutter.ModifierType.BUTTON1_MASK) === 0)) {
+            // Cancelled, or the release went elsewhere (the button is up).
             this.cancelPress();
             return true;
         }
