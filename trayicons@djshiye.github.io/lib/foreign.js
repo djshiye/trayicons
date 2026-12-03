@@ -11,6 +11,7 @@ import {debug} from './util.js';
 
 // GNOME's own indicators, and buttons other extensions place on purpose
 // (Spawn's app menu): never taken.
+export const NOT_TAKEN_PREFIXES = ['trayicons-', 'appindicator-'];
 export const NOT_TAKEN = new Set([
     'activities', 'appMenu', 'aggregateMenu', 'quickSettings', 'dateMenu',
     'a11y', 'keyboard', 'dwellClick', 'screenRecording', 'screenSharing',
@@ -37,6 +38,13 @@ export class ForeignIcon {
         this._handler = handler;
         this._press = null;
         this._savedStyle = button.style;
+        // The extension's own wish to show its button, kept apart from ours.
+        this._wantVisible = this.container.visible;
+        this._settingVisible = false;
+        this._visibleId = this.container.connect('notify::visible', () => {
+            if (!this._settingVisible)
+                this._wantVisible = this.container.visible;
+        });
         this._spacing = null;
         // The button, not its container: events only pass reactive actors.
         this._capturedId = button.connect('captured-event',
@@ -54,11 +62,22 @@ export class ForeignIcon {
         // way) never passes our capture: click for the held-off gesture.
         this._replaying = false;
         this._pressId = button.connect('button-press-event', (_a, event) => {
-            if (!this._replaying && event.get_button() === Clutter.BUTTON_PRIMARY &&
-                this._gesture && this._gestureWanted)
+            if (!this._replaying && this._gestureTakes(event.get_button()))
                 this._gesture.emit('recognize');
             return Clutter.EVENT_PROPAGATE;
         });
+        this._touchId = button.connect('touch-event', (_a, event) => {
+            if (!this._replaying && event.type() === Clutter.EventType.TOUCH_BEGIN &&
+                this._gestureTakes(0))
+                this._gesture.emit('recognize');
+            return Clutter.EVENT_PROPAGATE;
+        });
+        // PanelMenu.Button turns its gesture on exactly when it has a menu.
+        this._menuSetId = 0;
+        try {
+            this._menuSetId = button.connect('menu-set',
+                () => (this._gestureWanted = this.button.menu !== null));
+        } catch {} // not a PanelMenu.Button
         if (this._gesture) {
             this._gestureWanted = this._gesture.enabled;
             this._gesture.set_enabled(false);
@@ -114,6 +133,44 @@ export class ForeignIcon {
         }
     }
 
+    /** Moves it into `box` without taking that as the extension's wish
+     * (Clutter shows an actor that gets a new parent). */
+    moveTo(box, index = -1) {
+        this._settingVisible = true;
+        try {
+            this.container.get_parent()?.remove_child(this.container);
+            if (index < 0)
+                box.add_child(this.container);
+            else
+                box.insert_child_at_index(this.container, index);
+            this.container.visible = this._wantVisible;
+        } finally {
+            this._settingVisible = false;
+        }
+    }
+
+    get wantVisible() {
+        return this._wantVisible;
+    }
+
+    /** Shows it when both the tray and its extension want it shown. */
+    setShown(shown) {
+        const visible = shown && this._wantVisible;
+        if (this.container.visible === visible)
+            return;
+        this._settingVisible = true;
+        this.container.visible = visible;
+        this._settingVisible = false;
+    }
+
+    /** True when the button's own click gesture would act on `button` (0: touch). */
+    _gestureTakes(button) {
+        if (!this._gesture || !this._gestureWanted)
+            return false;
+        const required = this._gesture.required_button ?? 0;
+        return required === 0 || button === 0 || required === button;
+    }
+
     /** Pads it like the tray's own icons (TrayButtonBase.applySpacing). */
     applySpacing(pad) {
         const own = `-natural-hpadding: ${pad}px; -minimum-hpadding: ${pad}px;`;
@@ -135,6 +192,16 @@ export class ForeignIcon {
         const type = event.type();
         const press = this._press;
 
+        // Other buttons and touch: what the held-off gesture would do, now.
+        if ((type === T.BUTTON_PRESS && event.get_button() !== Clutter.BUTTON_PRIMARY) ||
+            type === T.TOUCH_BEGIN) {
+            this.cancelPress();
+            const button = type === T.TOUCH_BEGIN ? 0 : event.get_button();
+            if (!this._gestureTakes(button))
+                return Clutter.EVENT_PROPAGATE;
+            this._gesture.emit('recognize');
+            return Clutter.EVENT_STOP;
+        }
         if (type === T.BUTTON_PRESS && event.get_button() === Clutter.BUTTON_PRIMARY) {
             this.cancelPress();
             if (this.menu?.isOpen)
@@ -194,7 +261,7 @@ export class ForeignIcon {
     // handlers on the press itself (all versions) get the press back.
     _click(held) {
         try {
-            if (this._gesture && this._gestureWanted)
+            if (this._gestureTakes(Clutter.BUTTON_PRIMARY))
                 this._gesture.emit('recognize');
         } catch (e) {
             debug('click gesture failed', e.message);
@@ -268,6 +335,11 @@ export class ForeignIcon {
             if (this._addedClass)
                 this.button.remove_style_class_name('trayicons-button');
             this.button.disconnect(this._pressId);
+            this.button.disconnect(this._touchId);
+            if (this._menuSetId)
+                this.button.disconnect(this._menuSetId);
+            this.container.disconnect(this._visibleId);
+            this.container.visible = this._wantVisible;
             if (this._gesture) {
                 this._gesture.disconnect(this._gestureId);
                 this._gesture.set_enabled(this._gestureWanted);
