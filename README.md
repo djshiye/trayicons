@@ -35,7 +35,7 @@ many more settings.
 ## Why Tray Icons
 
 <table>
-  <tr><td><strong>Your icons, your way</strong></td><td>Show, hide or tuck each icon into a drawer behind a small arrow. Drag them into the order you like, right in the top bar; it is remembered across restarts. The settings window lists every app that has used the tray, even when it isn't running.</td></tr>
+  <tr><td><strong>Your icons, your way</strong></td><td>Show, hide or tuck each icon into a drawer behind a small arrow. Drag them into the order you like, right in the top bar; it is remembered across restarts. Other extensions' icons join in too, with the same spacing. The settings window lists every app that has used the tray, even when it isn't running.</td></tr>
   <tr><td><strong>Never loses an icon</strong></td><td>When an app restarts, its icon comes back in the same place. Icons stay put through screen lock, and apps that started before the tray are found too.</td></tr>
   <tr><td><strong>Real menus</strong></td><td>App menus open as native GNOME menus, with check marks, radio choices, submenus and icons. Left click opens the app, right click shows its menu, middle click and the mouse wheel work too.</td></tr>
   <tr><td><strong>Fits your desktop</strong></td><td>Works with <a href="https://github.com/djshiye/fedora-glass">Fedora Glass</a> and <a href="https://github.com/djshiye/spawn">Spawn</a>: tray icons get Glass's panel effects, and clicks pass between Spawn's menu and the tray. An optional glass pill suits translucent and blurred panels.</td></tr>

@@ -4,6 +4,7 @@
 
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
@@ -16,6 +17,7 @@ import {
 } from './trayButton.js';
 import {gettext as _} from 'resource:///org/gnome/shell/extensions/extension.js';
 
+import {ForeignIcon, NOT_TAKEN, NOT_TAKEN_PREFIXES} from './foreign.js';
 import {Debouncer, cleanString, isIconName, debug, warn} from './util.js';
 
 const MAX_KNOWN_ICONS = 100;
@@ -56,6 +58,9 @@ export class Tray {
         this._settings = settings;
         this._watcher = watcher;
         this._buttons = new Map(); // uniqueKey (or legacy actor) -> button
+        this._foreign = new Map(); // ext:role -> ForeignIcon (other extensions' buttons)
+        this._foreignBox = null;   // the panel box they are taken from
+        this._foreignIds = [];
         this._arrival = new Map(); // key -> arrival sequence, for stable order
         this._seq = 0;
         this._roleSeq = 0;
@@ -88,6 +93,7 @@ export class Tray {
             ['icon-style', () => this._forEach(b => b.updateIcon())],
             ['icon-spacing', () => {
                 this._forEach(b => b.applySpacing());
+                this._spaceForeign();
                 this._applyDrawerSpacing();
             }],
             ['icon-opacity', () => this._forEach(b => b.updateEffects())],
@@ -131,15 +137,161 @@ export class Tray {
             right: Main.panel._rightBox,
         };
         const target = boxes[this._settings.get_string('tray-position')] ?? Main.panel._rightBox;
+        // Moving to another area: give the extensions' buttons back first,
+        // next to where the tray was.
+        if (this._foreignBox && this._foreignBox !== target)
+            this._releaseForeign();
         const parent = this._box.get_parent();
         if (parent && parent !== target)
             parent.remove_child(this._box);
-        const index = Math.min(this._settings.get_int('tray-index'),
-            target.get_n_children() - (parent === target ? 1 : 0));
-        if (parent === target)
+        // tray-index counts the area's other buttons, but not the ones the
+        // tray takes in (they are inside it once taken, outside before).
+        const others = target.get_children().filter(c =>
+            c !== this._box && !this._takeableRole(c));
+        const ref = others[Math.max(0, this._settings.get_int('tray-index'))];
+        let index = ref ? target.get_children().indexOf(ref) : target.get_n_children();
+        if (parent === target) {
+            if (target.get_children().indexOf(this._box) < index)
+                index--;
             target.set_child_at_index(this._box, index);
-        else
+        } else {
             target.insert_child_at_index(this._box, index);
+        }
+        if (!Main.sessionMode.isLocked)
+            this._watchForeign(target);
+    }
+
+    // ---- Other extensions' buttons -------------------------------------
+
+    /** Takes other extensions' buttons from `box` (the tray's panel box). */
+    _watchForeign(box) {
+        if (box === this._foreignBox)
+            return;
+        this._releaseForeign();
+        this._foreignBox = box;
+        this._foreignIds = [box.connect('child-added', () => this._takeForeignSoon())];
+        this._takeForeign();
+    }
+
+    // An extension adds its button to the box right after naming it in the
+    // status area; take it once that call is done.
+    _takeForeignSoon() {
+        if (this._foreignIdle)
+            return;
+        this._foreignIdle = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            this._foreignIdle = 0;
+            this._takeForeign();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    /** The status-area name of `container` when the tray may take it in. */
+    _takeableRole(container) {
+        for (const [role, button] of Object.entries(Main.panel.statusArea)) {
+            if (button?.container !== container)
+                continue;
+            if (NOT_TAKEN.has(role) || NOT_TAKEN_PREFIXES.some(p => role.startsWith(p)))
+                return null;
+            return role;
+        }
+        return null;
+    }
+
+    _takeForeign() {
+        const box = this._foreignBox;
+        if (!box || !this._box || Main.sessionMode.isLocked)
+            return;
+        let taken = false;
+        for (const container of box.get_children()) {
+            const role = this._takeableRole(container);
+            const button = role && Main.panel.statusArea[role];
+            if (!button || this._foreign.has(`ext:${role}`))
+                continue;
+            const kids = box.get_children();
+            const before = kids.indexOf(container) < kids.indexOf(this._box);
+            const icon = new ForeignIcon(role, button, this);
+            icon.before = before;
+            icon.destroyId = container.connect('destroy', () => this._forgetForeign(icon));
+            // Its extension may move it elsewhere itself: let it go then.
+            icon.parentId = container.connect('parent-set', () => {
+                if (!this._movingForeign && container.get_parent() !== this._box)
+                    this._forgetForeign(icon);
+            });
+            this._movingForeign = true;
+            icon.moveTo(this._box);
+            this._movingForeign = false;
+            this._foreign.set(icon.trayKey, icon);
+            if (!this._arrival.has(icon.trayKey))
+                this._arrival.set(icon.trayKey, this._seq++);
+            icon.applySpacing(this._settings.get_int('icon-spacing'));
+            taken = true;
+            debug('took extension button', role);
+        }
+        if (taken)
+            this._layout();
+    }
+
+    // Its extension destroyed it (turned off) or moved it away.
+    _forgetForeign(icon) {
+        if (this._foreign.get(icon.trayKey) !== icon)
+            return;
+        this._foreign.delete(icon.trayKey);
+        icon.container.disconnect(icon.destroyId);
+        icon.container.disconnect(icon.parentId);
+        icon.release();
+        this._layout();
+        // Moved back next to the tray: take it in again.
+        this._takeForeignSoon();
+    }
+
+    _spaceForeign() {
+        const pad = this._settings.get_int('icon-spacing');
+        for (const icon of this._foreign.values())
+            icon.applySpacing(pad);
+    }
+
+    /** Gives every taken button back to its panel box, next to the tray. */
+    _releaseForeign() {
+        if (this._foreignIdle) {
+            GLib.source_remove(this._foreignIdle);
+            this._foreignIdle = 0;
+        }
+        const box = this._foreignBox;
+        this._foreignIds.forEach(id => box?.disconnect(id));
+        this._foreignIds = [];
+        // In their order in the tray: the ones that were before it go back
+        // before it, the others after it.
+        const kids = this._box?.get_children() ?? [];
+        const icons = [...this._foreign.values()]
+            .sort((a, b) => kids.indexOf(a.container) - kids.indexOf(b.container));
+        this._foreign.clear();
+        const home = box && this._box?.get_parent() === box;
+        let before = home ? box.get_children().indexOf(this._box) : 0;
+        let after = before + 1;
+        this._movingForeign = true;
+        for (const icon of icons) {
+            const c = icon.container;
+            c.disconnect(icon.destroyId);
+            c.disconnect(icon.parentId);
+            icon.release();
+            if (!box) {
+                c.get_parent()?.remove_child(c);
+                continue;
+            }
+            const show = icon.wantVisible;
+            c.get_parent()?.remove_child(c);
+            if (!home) {
+                box.add_child(c);
+            } else if (icon.before) {
+                box.insert_child_at_index(c, before++);
+                after++;
+            } else {
+                box.insert_child_at_index(c, after++);
+            }
+            c.visible = show; // being added showed it
+        }
+        this._movingForeign = false;
+        this._foreignBox = null;
     }
 
     _updateGroupStyle() {
@@ -155,8 +307,11 @@ export class Tray {
         // session-mode change, which pushes our box to the start of its area.
         // Our handler runs after the panel's, so put the box back in place.
         if (locked) {
-            this._forEach(b => b.cancelPress?.());
+            this._icons().forEach(b => b.cancelPress?.());
             this._forEach(b => b.menu?.close?.());
+            // The tray hides on the lock screen; extensions' buttons that
+            // stay there go back to the panel (taken in again on unlock).
+            this._releaseForeign();
         }
         else
             this._placeBox();
@@ -262,13 +417,18 @@ export class Tray {
     _trimArrival() {
         if (this._arrival.size <= MAX_ARRIVALS)
             return;
-        const live = new Set([...this._buttons.values()].map(b => b.trayKey));
+        const live = new Set(this._icons().map(b => b.trayKey));
         for (const key of this._arrival.keys()) {
             if (this._arrival.size <= MAX_ARRIVALS)
                 break;
             if (!live.has(key))
                 this._arrival.delete(key);
         }
+    }
+
+    /** Tray buttons and taken extension buttons. */
+    _icons() {
+        return [...this._buttons.values(), ...this._foreign.values()];
     }
 
     _forEach(fn) {
@@ -305,7 +465,7 @@ export class Tray {
         const hidePassive = this._settings.get_boolean('hide-passive');
 
         const rank = this._ranker(this._readKnownIcons().map(e => e.key));
-        const buttons = [...this._buttons.values()]
+        const buttons = this._icons()
             .map(b => [rank(b.trayKey), b])
             .sort(([a], [b]) => a - b)
             .map(([, b]) => b);
@@ -331,16 +491,19 @@ export class Tray {
         const locked = Main.sessionMode.isLocked;
         for (const b of buttons) {
             const key = b.trayKey;
-            const passive = hidePassive && b.item.status === 'Passive';
+            const passive = hidePassive && b.item?.status === 'Passive';
             const visible = !locked && !hidden.has(key) && !passive &&
                 (!collapsed.has(key) || expanded);
-            b.container.visible = visible;
+            if (b.setShown)
+                b.setShown(visible); // an extension's button: it may hide it too
+            else
+                b.container.visible = visible;
             if (!visible)
                 b.menu?.close?.();
         }
 
         const anyInDrawer = drawerItems.some(b =>
-            !(hidePassive && b.item.status === 'Passive'));
+            !(hidePassive && b.item?.status === 'Passive'));
         this._drawer.container.visible = anyInDrawer;
         this._drawerIcon.icon_name = expanded ? 'pan-end-symbolic' : 'pan-start-symbolic';
         this._drawer.accessible_name = expanded ? _('Hide extra tray icons') : _('Show more tray icons');
@@ -357,7 +520,7 @@ export class Tray {
     _groupButtons(inDrawer) {
         const collapsed = new Set(this._settings.get_strv('collapsed-icons'));
         const kids = this._box.get_children();
-        return [...this._buttons.values()]
+        return this._icons()
             .filter(b => b.container.get_parent() === this._box && b.container.visible &&
                 collapsed.has(b.trayKey) === inDrawer)
             .sort((a, b) => kids.indexOf(a.container) - kids.indexOf(b.container));
@@ -373,25 +536,31 @@ export class Tray {
             return false;
         this._drag = {button, inDrawer, startKeys: group.map(b => b.trayKey)};
         button.menu?.close?.();
-        button.add_style_class_name('trayicons-dragging');
-        setDragCursor(button, true);
+        const actor = button.dragActor ?? button;
+        actor.add_style_class_name('trayicons-dragging');
+        setDragCursor(actor, true);
         return true;
     }
 
-    dragMotion(button, stageX) {
+    dragMotion(button, stageX, stageY) {
         if (this._drag?.button !== button)
             return;
         const others = this._groupButtons(this._drag.inDrawer).filter(b => b !== button);
         if (!others.length)
             return;
-        const rtl = this._box.get_text_direction() === Clutter.TextDirection.RTL;
+        // Dash to Panel and others can put the top bar on a screen side,
+        // which stacks the tray from top to bottom.
+        const vertical = this._box.orientation === Clutter.Orientation.VERTICAL ||
+            this._box.vertical === true;
+        const rtl = !vertical && this._box.get_text_direction() === Clutter.TextDirection.RTL;
+        const pos = vertical ? stageY : stageX;
         // How many icons the pointer has passed, in reading order.
         let k = 0;
         for (const b of others) {
-            const [bx] = b.container.get_transformed_position();
-            const [bw] = b.container.get_transformed_size();
-            const centre = bx + bw / 2;
-            if (rtl ? stageX < centre : stageX > centre)
+            const [bx, by] = b.container.get_transformed_position();
+            const [bw, bh] = b.container.get_transformed_size();
+            const centre = vertical ? by + bh / 2 : bx + bw / 2;
+            if (rtl ? pos < centre : pos > centre)
                 k++;
         }
         const kids = this._box.get_children();
@@ -415,8 +584,9 @@ export class Tray {
         if (drag?.button !== button)
             return;
         this._drag = null;
-        button.remove_style_class_name('trayicons-dragging');
-        setDragCursor(button, false);
+        const actor = button.dragActor ?? button;
+        actor.remove_style_class_name('trayicons-dragging');
+        setDragCursor(actor, false);
         if (!this._box)
             return;
 
@@ -445,7 +615,7 @@ export class Tray {
     _fullOrder() {
         const known = this._readKnownIcons().map(e => e.key);
         const rank = this._ranker(known);
-        const live = [...this._buttons.values()].map(b => b.trayKey);
+        const live = this._icons().map(b => b.trayKey);
         // Only apps still listed or running: forgotten keys would otherwise
         // pile up until a new place no longer fits under MAX_ORDER.
         const wanted = new Set([...known, ...live]);
@@ -496,6 +666,16 @@ export class Tray {
                 iconName: settingsIconName(b.item),
                 active: !allInactive,
                 rank: rank(b.trayKey),
+            });
+        }
+        for (const icon of this._foreign.values()) {
+            const key = cleanString(icon.trayKey, 128);
+            entries.set(key, {
+                key,
+                title: cleanString(icon.title, 128),
+                iconName: isIconName(icon.iconName) ? icon.iconName : '',
+                active: !allInactive,
+                rank: rank(icon.trayKey),
             });
         }
         const sorted = [...entries.values()].sort((a, b) => a.rank - b.rank);
@@ -588,6 +768,8 @@ export class Tray {
         this._watcher.disconnectObject(this);
         if (this._legacyManager)
             this._stopLegacy();
+        // Before the box goes: the extensions' buttons are theirs.
+        this._releaseForeign();
         for (const b of this._buttons.values())
             b.destroy();
         this._buttons.clear();

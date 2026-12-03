@@ -18,6 +18,8 @@ Apps that aren't running right now stay on the list, so you can set them up befo
 
 You can also drag an icon in the top bar: press it, move it left or right, and let go. The new place is saved the same way, and kept after a restart or a new login. Press Esc while dragging to put it back. Icons in the drawer can be dragged among themselves while the drawer is open.
 
+Other extensions' icons that sit next to the tray (a clipboard manager, an extension list and so on) join it too: they get the same spacing, can be dragged into place, and are listed here so you can hide them or tuck them into the drawer. GNOME's own icons (Quick Settings, the clock, the keyboard layout) stay where GNOME puts them. Turning Tray Icons off puts every extension icon back where it was.
+
 ## Appearance
 
 | Setting | What it does | Default |
