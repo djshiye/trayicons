@@ -378,20 +378,25 @@ export class Tray {
         return true;
     }
 
-    dragMotion(button, stageX) {
+    dragMotion(button, stageX, stageY) {
         if (this._drag?.button !== button)
             return;
         const others = this._groupButtons(this._drag.inDrawer).filter(b => b !== button);
         if (!others.length)
             return;
-        const rtl = this._box.get_text_direction() === Clutter.TextDirection.RTL;
+        // Dash to Panel and others can put the top bar on a screen side,
+        // which stacks the tray from top to bottom.
+        const vertical = this._box.orientation === Clutter.Orientation.VERTICAL ||
+            this._box.vertical === true;
+        const rtl = !vertical && this._box.get_text_direction() === Clutter.TextDirection.RTL;
+        const pos = vertical ? stageY : stageX;
         // How many icons the pointer has passed, in reading order.
         let k = 0;
         for (const b of others) {
-            const [bx] = b.container.get_transformed_position();
-            const [bw] = b.container.get_transformed_size();
-            const centre = bx + bw / 2;
-            if (rtl ? stageX < centre : stageX > centre)
+            const [bx, by] = b.container.get_transformed_position();
+            const [bw, bh] = b.container.get_transformed_size();
+            const centre = vertical ? by + bh / 2 : bx + bw / 2;
+            if (rtl ? pos < centre : pos > centre)
                 k++;
         }
         const kids = this._box.get_children();

@@ -913,7 +913,7 @@ export const TrayButton = GObject.registerClass({
                     return true;
                 }
             }
-            this._dragHandler.dragMotion(this, x);
+            this._dragHandler.dragMotion(this, x, y);
             return true;
         }
         // Released.
