@@ -4,6 +4,7 @@
 
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
@@ -16,6 +17,7 @@ import {
 } from './trayButton.js';
 import {gettext as _} from 'resource:///org/gnome/shell/extensions/extension.js';
 
+import {ForeignIcon, NOT_TAKEN} from './foreign.js';
 import {Debouncer, cleanString, isIconName, debug, warn} from './util.js';
 
 const MAX_KNOWN_ICONS = 100;
@@ -56,6 +58,9 @@ export class Tray {
         this._settings = settings;
         this._watcher = watcher;
         this._buttons = new Map(); // uniqueKey (or legacy actor) -> button
+        this._foreign = new Map(); // ext:role -> ForeignIcon (other extensions' buttons)
+        this._foreignBox = null;   // the panel box they are taken from
+        this._foreignIds = [];
         this._arrival = new Map(); // key -> arrival sequence, for stable order
         this._seq = 0;
         this._roleSeq = 0;
@@ -88,6 +93,7 @@ export class Tray {
             ['icon-style', () => this._forEach(b => b.updateIcon())],
             ['icon-spacing', () => {
                 this._forEach(b => b.applySpacing());
+                this._spaceForeign();
                 this._applyDrawerSpacing();
             }],
             ['icon-opacity', () => this._forEach(b => b.updateEffects())],
@@ -140,6 +146,100 @@ export class Tray {
             target.set_child_at_index(this._box, index);
         else
             target.insert_child_at_index(this._box, index);
+        this._watchForeign(target);
+    }
+
+    // ---- Other extensions' buttons -------------------------------------
+
+    /** Takes other extensions' buttons from `box` (the tray's panel box). */
+    _watchForeign(box) {
+        if (box === this._foreignBox)
+            return;
+        this._releaseForeign();
+        this._foreignBox = box;
+        this._foreignIds = [box.connect('child-added', () => this._takeForeignSoon())];
+        this._takeForeign();
+    }
+
+    // An extension adds its button to the box right after naming it in the
+    // status area; take it once that call is done.
+    _takeForeignSoon() {
+        if (this._foreignIdle)
+            return;
+        this._foreignIdle = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            this._foreignIdle = 0;
+            this._takeForeign();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _takeForeign() {
+        const box = this._foreignBox;
+        if (!box || !this._box)
+            return;
+        let taken = false;
+        for (const [role, button] of Object.entries(Main.panel.statusArea)) {
+            const container = button?.container;
+            if (!container || role.startsWith('trayicons-') || NOT_TAKEN.has(role) ||
+                container.get_parent() !== box || this._foreign.has(`ext:${role}`))
+                continue;
+            const kids = box.get_children();
+            const before = kids.indexOf(container) < kids.indexOf(this._box);
+            const icon = new ForeignIcon(role, button, this);
+            icon.before = before;
+            icon.destroyId = container.connect('destroy', () => this._forgetForeign(icon));
+            box.remove_child(container);
+            this._box.add_child(container);
+            this._foreign.set(icon.trayKey, icon);
+            if (!this._arrival.has(icon.trayKey))
+                this._arrival.set(icon.trayKey, this._seq++);
+            icon.applySpacing(this._settings.get_int('icon-spacing'));
+            taken = true;
+            debug('took extension button', role);
+        }
+        if (taken)
+            this._layout();
+    }
+
+    // Its extension destroyed it (turned off, screen locked).
+    _forgetForeign(icon) {
+        if (this._foreign.get(icon.trayKey) !== icon)
+            return;
+        this._foreign.delete(icon.trayKey);
+        icon.release();
+        this._layout();
+    }
+
+    _spaceForeign() {
+        const pad = this._settings.get_int('icon-spacing');
+        for (const icon of this._foreign.values())
+            icon.applySpacing(pad);
+    }
+
+    /** Gives every taken button back to its panel box, next to the tray. */
+    _releaseForeign() {
+        if (this._foreignIdle) {
+            GLib.source_remove(this._foreignIdle);
+            this._foreignIdle = 0;
+        }
+        const box = this._foreignBox;
+        this._foreignIds.forEach(id => box?.disconnect(id));
+        this._foreignIds = [];
+        for (const icon of this._foreign.values()) {
+            icon.container.disconnect(icon.destroyId);
+            icon.release();
+            const c = icon.container;
+            c.get_parent()?.remove_child(c);
+            if (box && this._box?.get_parent() === box) {
+                const at = box.get_children().indexOf(this._box);
+                box.insert_child_at_index(c, icon.before ? at : at + 1);
+            } else {
+                box?.add_child(c);
+            }
+            c.visible = true;
+        }
+        this._foreign.clear();
+        this._foreignBox = null;
     }
 
     _updateGroupStyle() {
@@ -155,7 +255,7 @@ export class Tray {
         // session-mode change, which pushes our box to the start of its area.
         // Our handler runs after the panel's, so put the box back in place.
         if (locked) {
-            this._forEach(b => b.cancelPress?.());
+            this._icons().forEach(b => b.cancelPress?.());
             this._forEach(b => b.menu?.close?.());
         }
         else
@@ -262,13 +362,18 @@ export class Tray {
     _trimArrival() {
         if (this._arrival.size <= MAX_ARRIVALS)
             return;
-        const live = new Set([...this._buttons.values()].map(b => b.trayKey));
+        const live = new Set(this._icons().map(b => b.trayKey));
         for (const key of this._arrival.keys()) {
             if (this._arrival.size <= MAX_ARRIVALS)
                 break;
             if (!live.has(key))
                 this._arrival.delete(key);
         }
+    }
+
+    /** Tray buttons and taken extension buttons. */
+    _icons() {
+        return [...this._buttons.values(), ...this._foreign.values()];
     }
 
     _forEach(fn) {
@@ -305,7 +410,7 @@ export class Tray {
         const hidePassive = this._settings.get_boolean('hide-passive');
 
         const rank = this._ranker(this._readKnownIcons().map(e => e.key));
-        const buttons = [...this._buttons.values()]
+        const buttons = this._icons()
             .map(b => [rank(b.trayKey), b])
             .sort(([a], [b]) => a - b)
             .map(([, b]) => b);
@@ -331,7 +436,7 @@ export class Tray {
         const locked = Main.sessionMode.isLocked;
         for (const b of buttons) {
             const key = b.trayKey;
-            const passive = hidePassive && b.item.status === 'Passive';
+            const passive = hidePassive && b.item?.status === 'Passive';
             const visible = !locked && !hidden.has(key) && !passive &&
                 (!collapsed.has(key) || expanded);
             b.container.visible = visible;
@@ -340,7 +445,7 @@ export class Tray {
         }
 
         const anyInDrawer = drawerItems.some(b =>
-            !(hidePassive && b.item.status === 'Passive'));
+            !(hidePassive && b.item?.status === 'Passive'));
         this._drawer.container.visible = anyInDrawer;
         this._drawerIcon.icon_name = expanded ? 'pan-end-symbolic' : 'pan-start-symbolic';
         this._drawer.accessible_name = expanded ? _('Hide extra tray icons') : _('Show more tray icons');
@@ -357,7 +462,7 @@ export class Tray {
     _groupButtons(inDrawer) {
         const collapsed = new Set(this._settings.get_strv('collapsed-icons'));
         const kids = this._box.get_children();
-        return [...this._buttons.values()]
+        return this._icons()
             .filter(b => b.container.get_parent() === this._box && b.container.visible &&
                 collapsed.has(b.trayKey) === inDrawer)
             .sort((a, b) => kids.indexOf(a.container) - kids.indexOf(b.container));
@@ -373,8 +478,9 @@ export class Tray {
             return false;
         this._drag = {button, inDrawer, startKeys: group.map(b => b.trayKey)};
         button.menu?.close?.();
-        button.add_style_class_name('trayicons-dragging');
-        setDragCursor(button, true);
+        const actor = button.dragActor ?? button;
+        actor.add_style_class_name('trayicons-dragging');
+        setDragCursor(actor, true);
         return true;
     }
 
@@ -420,8 +526,9 @@ export class Tray {
         if (drag?.button !== button)
             return;
         this._drag = null;
-        button.remove_style_class_name('trayicons-dragging');
-        setDragCursor(button, false);
+        const actor = button.dragActor ?? button;
+        actor.remove_style_class_name('trayicons-dragging');
+        setDragCursor(actor, false);
         if (!this._box)
             return;
 
@@ -450,7 +557,7 @@ export class Tray {
     _fullOrder() {
         const known = this._readKnownIcons().map(e => e.key);
         const rank = this._ranker(known);
-        const live = [...this._buttons.values()].map(b => b.trayKey);
+        const live = this._icons().map(b => b.trayKey);
         // Only apps still listed or running: forgotten keys would otherwise
         // pile up until a new place no longer fits under MAX_ORDER.
         const wanted = new Set([...known, ...live]);
@@ -501,6 +608,16 @@ export class Tray {
                 iconName: settingsIconName(b.item),
                 active: !allInactive,
                 rank: rank(b.trayKey),
+            });
+        }
+        for (const icon of this._foreign.values()) {
+            const key = cleanString(icon.trayKey, 128);
+            entries.set(key, {
+                key,
+                title: cleanString(icon.title, 128),
+                iconName: isIconName(icon.iconName) ? icon.iconName : '',
+                active: !allInactive,
+                rank: rank(icon.trayKey),
             });
         }
         const sorted = [...entries.values()].sort((a, b) => a.rank - b.rank);
@@ -593,6 +710,8 @@ export class Tray {
         this._watcher.disconnectObject(this);
         if (this._legacyManager)
             this._stopLegacy();
+        // Before the box goes: the extensions' buttons are theirs.
+        this._releaseForeign();
         for (const b of this._buttons.values())
             b.destroy();
         this._buttons.clear();

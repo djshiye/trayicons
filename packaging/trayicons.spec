@@ -83,6 +83,10 @@ test -x %{buildroot}%{_bindir}/trayicons-enable
 %{_licensedir}/%{name}
 
 %changelog
+* Thu Dec 03 2026 Dino Klisura <115914552+djshiye@users.noreply.github.com> - 1.2-1
+- Other extensions' top-bar icons join the tray: same spacing, drag to rearrange
+- Dragging works on side panels (Dash to Panel on the left or right)
+
 * Wed Dec 02 2026 Dino Klisura <115914552+djshiye@users.noreply.github.com> - 1.1-1
 - Drag tray icons in the top bar to rearrange them; the order is remembered
 
