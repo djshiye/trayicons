@@ -33,6 +33,8 @@ const MAX_STRING_BYTES = 64 * 1024;
 const MAX_PROPERTIES = 64;
 const MAX_KEY_BYTES = 64;               // property names are short words
 const MAX_INTROSPECT_BYTES = 16 * 1024; // a tray item's XML is a few KiB
+const MAX_PIXMAP_BYTES = 4 * 1024 * 1024;   // kept per pixmap property
+const PIXMAP_TARGET_SIDE = 64;              // a tray icon is drawn at about this size
 
 // How often an app can make us read its properties. GetAll is never started
 // sooner than MIN_FETCH_INTERVAL_MS after the last one. An app whose reply
@@ -56,6 +58,14 @@ const GONE_ERRORS = new Set([
     'org.freedesktop.DBus.Error.ServiceUnknown',
     'org.freedesktop.DBus.Error.NameHasNoOwner',
 ]);
+
+function isCancelled(e) {
+    return !!e?.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED);
+}
+
+function isTimeout(e) {
+    return !!e?.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.TIMED_OUT);
+}
 
 function isObjectGone(e) {
     if (!(e instanceof GLib.Error) || !Gio.DBusError.is_remote_error(e))
@@ -82,11 +92,18 @@ function readString(v) {
     return v.unpack();
 }
 
-/** a(iiay) -> [[w, h, GLib.Bytes]], only well-formed and reasonably sized. */
+/**
+ * a(iiay) -> [[w, h, GLib.Bytes]], only well-formed and reasonably sized.
+ * An app may send many sizes; a tray icon needs one, so keep the smallest
+ * one that is big enough (PIXMAP_TARGET_SIDE) and the largest smaller one
+ * (a fallback if the other is dropped), within MAX_PIXMAP_BYTES in all.
+ * Kept data is copied into fresh Bytes: otherwise each one would keep the
+ * whole reply it came from alive.
+ */
 function readPixmaps(v) {
     if (!v.is_of_type(T.pixmaps))
         return [];
-    const out = [];
+    const found = [];
     const n = Math.min(v.n_children(), LIMITS.MAX_PIXMAPS);
     for (let i = 0; i < n; i++) {
         const px = v.get_child_value(i);
@@ -97,7 +114,21 @@ function readPixmaps(v) {
         const data = px.get_child_value(2);
         if (data.n_children() !== w * h * 4)
             continue;
-        out.push([w, h, data.get_data_as_bytes()]);
+        found.push([w, h, data]);
+    }
+    found.sort((a, b) => a[0] - b[0]);
+    const big = found.find(p => p[0] >= PIXMAP_TARGET_SIDE);
+    const small = found.filter(p => p[0] < PIXMAP_TARGET_SIDE).pop();
+    const out = [];
+    let total = 0;
+    for (const p of [small, big]) {
+        if (!p)
+            continue;
+        const size = p[0] * p[1] * 4;
+        if (total + size > MAX_PIXMAP_BYTES)
+            continue;
+        total += size;
+        out.push([p[0], p[1], new GLib.Bytes(p[2].get_data_as_bytes().toArray())]);
     }
     return out;
 }
@@ -224,6 +255,11 @@ export class StatusNotifierItem extends EventEmitter {
         this._activateUnsupported = false;
         this._tokenUnsupported = false;
         this._objectGone = false;   // a read found the object missing
+        // Bumped by reload(): a read that started earlier may have hit the
+        // object while the app had it unexported.
+        this._generation = 0;
+        // Cancelled by destroy(), so no call outlives the item.
+        this._cancellable = new Gio.Cancellable();
         this._goneEmitted = false;
         this._refreshing = false;
         this._refreshAgain = false;
@@ -241,7 +277,17 @@ export class StatusNotifierItem extends EventEmitter {
         this._propsSignalId = this._conn.signal_subscribe(busName,
             'org.freedesktop.DBus.Properties', 'PropertiesChanged', objectPath,
             ITEM_INTERFACE, Gio.DBusSignalFlags.NONE,
-            () => this._refresher.schedule());
+            () => this._scheduleRefresh());
+    }
+
+    /**
+     * Ask for a read soon. A read already booked is left alone: it will see
+     * the latest state, and moving it back for every signal would let a
+     * flood of them keep it from ever running.
+     */
+    _scheduleRefresh() {
+        if (!this._refresher.pending)
+            this._refresher.schedule();
     }
 
     get uniqueKey() {
@@ -340,14 +386,18 @@ export class StatusNotifierItem extends EventEmitter {
             return;
         this._activateUnsupported = false;
         this._tokenUnsupported = false;
-        this._refresher.schedule();
+        // A read in flight began before this and may report the object as
+        // gone: _refresh compares generations and reads again.
+        this._generation++;
+        this._objectGone = false;
+        this._scheduleRefresh();
     }
 
     _call(iface, method, params, replyType = null, timeout = LIMITS.DBUS_TIMEOUT_MS) {
         return new Promise((resolve, reject) => {
             this._conn.call(this.busName, this.objectPath, iface, method, params,
                 replyType ? new GLib.VariantType(replyType) : null,
-                Gio.DBusCallFlags.NO_AUTO_START, timeout, null,
+                Gio.DBusCallFlags.NO_AUTO_START, timeout, this._cancellable,
                 (conn, res) => {
                     try {
                         resolve(conn.call_finish(res));
@@ -371,7 +421,7 @@ export class StatusNotifierItem extends EventEmitter {
             this._noteReply(broken || reply.get_size() > MAX_REPLY_BYTES);
             return raw;
         } catch (e) {
-            if (this._destroyed)
+            if (this._destroyed || isCancelled(e))
                 return null;
             // An error's message is app text too, and can be just as big.
             if (errorSize(e) > MAX_REPLY_BYTES) {
@@ -379,8 +429,13 @@ export class StatusNotifierItem extends EventEmitter {
                 return null;
             }
             // The object or its app is gone: there is nothing to fall back to.
-            if (isPeerGone(e)) {
+            if (isPeerGone(e) || isObjectGone(e)) {
                 this._objectGone ||= isObjectGone(e);
+                return null;
+            }
+            // A stuck app would stall every single Get just the same.
+            if (isTimeout(e)) {
+                debug(`GetAll timed out for ${this.uniqueKey}`);
                 return null;
             }
             // Some apps fail GetAll because one getter is broken; read one by one.
@@ -473,11 +528,12 @@ export class StatusNotifierItem extends EventEmitter {
                 this._newStatus = status;
                 if (!this._statusDebouncer.pending)
                     this._statusDebouncer.schedule();
+                return;
             }
-            return;
+            // Missing or invalid value: read the real one from the app.
         }
         if (signal.startsWith('New'))
-            this._refresher.schedule();
+            this._scheduleRefresh();
     }
 
     _applyNewStatus() {
@@ -513,10 +569,18 @@ export class StatusNotifierItem extends EventEmitter {
         }
 
         this._refreshing = true;
+        const generation = this._generation;
         try {
             const raw = await this._fetchAll();
             if (this._destroyed)
                 return;
+            if (this._objectGone && generation !== this._generation) {
+                // The app registered again (reload) while this read ran: it
+                // may have hit the object between unexport and export.
+                this._objectGone = false;
+                this._refreshAgain = true;
+                return;
+            }
             if (this._objectGone) {
                 // Let the watcher drop it; it may come back by registering again.
                 if (!this._goneEmitted) {
@@ -540,7 +604,7 @@ export class StatusNotifierItem extends EventEmitter {
         this._refreshing = false;
         if (this._refreshAgain && !this._destroyed) {
             this._refreshAgain = false;
-            this._refresher.schedule();
+            this._scheduleRefresh();
         }
     }
 
@@ -566,7 +630,7 @@ export class StatusNotifierItem extends EventEmitter {
 
     _fire(method, params) {
         return this._call(ITEM_INTERFACE, method, params).catch(e => {
-            if (!isUnknownMethod(e) && !isPeerGone(e))
+            if (!isUnknownMethod(e) && !isPeerGone(e) && !isCancelled(e))
                 debug(`${method} failed for ${this.key}:`, e.message);
             throw e;
         });
@@ -598,7 +662,7 @@ export class StatusNotifierItem extends EventEmitter {
         } catch (e) {
             // The item may have been unexported: a read will tell.
             if (isObjectGone(e))
-                this._refresher.schedule();
+                this._scheduleRefresh();
             if (isUnknownMethod(e)) {
                 this._activateUnsupported = true;
                 return false;
@@ -623,6 +687,7 @@ export class StatusNotifierItem extends EventEmitter {
         if (this._destroyed)
             return;
         this._destroyed = true;
+        this._cancellable.cancel();
         this._refresher.cancel();
         this._statusDebouncer.cancel();
         if (this._fetchTimerId)

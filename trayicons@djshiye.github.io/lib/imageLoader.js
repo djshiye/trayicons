@@ -49,6 +49,62 @@ const MAX_SVG_USES = 64;
  */
 const MAX_FILE_LOADS = 4;
 let _fileLoads = 0;
+/**
+ * Loads waiting for one of those slots, first come first served. Bounded, so
+ * a flood of icon changes can't pile up promises without end; past it a load
+ * gives up (null) like an unreadable file.
+ */
+const MAX_FILE_WAITERS = 32;
+const _fileWaiters = [];
+
+/**
+ * Take one of the MAX_FILE_LOADS slots, waiting in line when all are busy.
+ * Resolves to false when the line is full. Rejects (and leaves the line) if
+ * `cancellable` is cancelled while waiting, so a destroyed button never
+ * holds a place or later takes a slot nobody will free.
+ * @returns {Promise<boolean>}
+ */
+function acquireFileSlot(cancellable) {
+    cancellable?.set_error_if_cancelled();
+    if (_fileLoads < MAX_FILE_LOADS && _fileWaiters.length === 0) {
+        _fileLoads++;
+        return Promise.resolve(true);
+    }
+    if (_fileWaiters.length >= MAX_FILE_WAITERS)
+        return Promise.resolve(false);
+    return new Promise((resolve, reject) => {
+        const waiter = {cancellable, handlerId: 0, grant: null};
+        waiter.grant = () => {
+            if (waiter.handlerId)
+                cancellable.disconnect(waiter.handlerId);
+            resolve(true);
+        };
+        if (cancellable) {
+            waiter.handlerId = cancellable.connect('cancelled', () => {
+                const at = _fileWaiters.indexOf(waiter);
+                if (at < 0)
+                    return; // Already given a slot.
+                _fileWaiters.splice(at, 1);
+                waiter.handlerId = 0;
+                try {
+                    cancellable.set_error_if_cancelled();
+                } catch (e) {
+                    reject(e);
+                }
+            });
+        }
+        _fileWaiters.push(waiter);
+    });
+}
+
+/** Give a slot back: the next in line, if any, takes it over. */
+function releaseFileSlot() {
+    const next = _fileWaiters.shift();
+    if (next)
+        next.grant(); // The slot passes on; the count stays.
+    else
+        _fileLoads--;
+}
 
 const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 // libpng inflates these while reading, up to megabytes each.
@@ -308,14 +364,13 @@ export function iconFromBytes(data, {maxSide = MAX_RASTER_SIDE, allowSvg = true,
  * @param {string} path  absolute path
  * @param {object} options  as for iconFromBytes (SVG is allowed)
  * @param {?Gio.Cancellable} cancellable
- * @returns {Promise<?Gio.Icon>} null if the file is not usable, or too many
- *   files are being read already
+ * @returns {Promise<?Gio.Icon>} null if the file is not usable (or far too
+ *   many reads are queued). Reads past the limit wait their turn.
  */
 export async function loadImageFile(path, {maxSide = MAX_RASTER_SIDE, size} = {},
     cancellable = null) {
-    if (_fileLoads >= MAX_FILE_LOADS)
+    if (!await acquireFileSlot(cancellable))
         return null;
-    _fileLoads++;
     const file = Gio.File.new_for_path(path);
     let stream;
     try {
@@ -364,7 +419,7 @@ export async function loadImageFile(path, {maxSide = MAX_RASTER_SIDE, size} = {}
     } finally {
         // Each await above settles only once its GIO worker has really
         // finished, so a stuck open or read keeps its slot.
-        _fileLoads--;
+        releaseFileSlot();
         stream?.close_async(GLib.PRIORITY_DEFAULT, null).catch(() => {});
     }
 }

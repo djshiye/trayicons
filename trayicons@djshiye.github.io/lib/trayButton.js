@@ -19,6 +19,10 @@ import {pixmapsToPixbuf} from './statusNotifierItem.js';
 import {isIconName, isImagePath, debug} from './util.js';
 
 const TOOLTIP_DELAY_MS = 450;
+// A tooltip shown this soon after another one went away appears at once, as
+// when sweeping the pointer along the row of icons.
+const TOOLTIP_WARM_US = 800 * 1000;
+const TOOLTIP_GAP = 6;
 // A menu that took longer than this to load is not popped open: the user
 // has likely moved on.
 const LATE_MENU_OPEN_US = 1000 * 1000;
@@ -30,7 +34,9 @@ const INDEX_MAX_DIRS = 64;           // folders listed per icon folder
 const INDEX_MAX_ENTRIES = 4096;      // entries read per icon folder
 const INDEX_CACHE_MAX = 32;          // icon folders whose listing is kept
 const INDEX_CACHE_MAX_FILES = 8192;  // image files kept, all listings together
-const INDEX_REBUILD_US = 2 * 1000 * 1000; // list a folder again at most this often
+const INDEX_REBUILD_US = 2 * 1000 * 1000; // a name seen missing for the first time may list the folder again after this
+const MISSING_TTL_US = 30 * 1000 * 1000;  // a name known to be missing is looked up again, by listing, after this
+const MISSING_MAX = 64;                   // missing names remembered per icon folder
 
 // Icon theme folder names: "22x22", "16x16@2", "scalable" or "symbolic".
 const SIZE_DIR_RE = /^(\d{1,4})x\1(?:@([1-9]\d?))?$/;
@@ -48,6 +54,17 @@ const _iconIndexes = new Map();
 let _indexedFiles = 0;
 // Cancellables of listings that are still running.
 const _indexBuilds = new Set();
+// When the last tooltip went away (monotonic µs), for the "warm" mode.
+let _tooltipHiddenAt = -Infinity;
+
+/** Set the text a screen reader reads after the name (St has no property for it). */
+function setAccessibleDescription(actor, text) {
+    try {
+        actor.get_accessible()?.set_description(text ?? '');
+    } catch {
+        // No accessibility support on this actor: nothing to set.
+    }
+}
 
 export function clearIconThemeCache() {
     _defaultTheme = null;
@@ -183,10 +200,13 @@ function trimIndexes(keep) {
     }
 }
 
-function startIndex(folder) {
+function startIndex(folder, missing) {
     const cancellable = new Gio.Cancellable();
     _indexBuilds.add(cancellable);
-    const index = {startedAt: GLib.get_monotonic_time(), files: 0, icons: null};
+    // `missing` (name -> when it was found missing) survives a new listing,
+    // so names that the folder never had don't make us list it again and again.
+    const index = {startedAt: GLib.get_monotonic_time(), files: 0, icons: null,
+        missing: missing ?? new Map()};
     index.icons = buildIndex(folder, cancellable).then(({icons, files}) => {
         // Count it only while it is cached: it may have been dropped meanwhile.
         if (_iconIndexes.get(folder) === index) {
@@ -213,6 +233,7 @@ function startIndex(folder) {
  */
 function iconIndex(folder, rebuild = false) {
     let index = _iconIndexes.get(folder);
+    const missing = index?.missing;
     if (index) {
         _iconIndexes.delete(folder); // Re-added below as the most recent.
         if (rebuild && GLib.get_monotonic_time() - index.startedAt > INDEX_REBUILD_US) {
@@ -220,7 +241,7 @@ function iconIndex(folder, rebuild = false) {
             index = null;
         }
     }
-    index ??= startIndex(folder);
+    index ??= startIndex(folder, missing);
     _iconIndexes.set(folder, index);
     trimIndexes(index);
     return index;
@@ -246,10 +267,26 @@ function fileRank(file, px) {
 async function findInThemePath(folder, name, px, cancellable) {
     let index = iconIndex(folder);
     let icons = await index.icons;
-    if (!icons.has(name) && GLib.get_monotonic_time() - index.startedAt > INDEX_REBUILD_US) {
-        // The app may have added the file since: list the folder again.
-        index = iconIndex(folder, true);
-        icons = await index.icons;
+    if (!icons.has(name)) {
+        const now = GLib.get_monotonic_time();
+        const missedAt = index.missing.get(name);
+        const known = missedAt !== undefined && now - missedAt < MISSING_TTL_US;
+        let settled = now - index.startedAt > INDEX_REBUILD_US;
+        if (!known && settled) {
+            // The app may have added the file since: list the folder again.
+            index = iconIndex(folder, true);
+            icons = await index.icons;
+            settled = true;
+        }
+        // Remember a miss only once the listing is old enough that the app
+        // has had its chance to write the file; a fresh listing may still
+        // be ahead of it.
+        if (!known && settled && !icons.has(name)) {
+            index.missing.delete(name);
+            index.missing.set(name, now);
+            if (index.missing.size > MISSING_MAX)
+                index.missing.delete(index.missing.keys().next().value);
+        }
     }
     cancellable.set_error_if_cancelled();
 
@@ -283,24 +320,33 @@ function samePixmaps(a, b) {
 }
 
 /**
- * The pixbuf for an item's pixmaps at `px` pixels. The last one made is
- * kept on `owner`, so a change that leaves the pixmaps alone (a status
- * change, say) does not convert them again.
+ * The pixbuf for an item's pixmaps at `px` pixels. The last two made (the
+ * normal and the attention icon) are kept on `owner`, so a change that
+ * leaves the pixmaps alone (a status change, say) and blinking between the
+ * two icons do not convert them again.
  */
 function pixmapsPixbuf(owner, pixmaps, px) {
     const cache = owner._pixmapCache;
-    if (cache && cache.px === px &&
-        (cache.pixmaps === pixmaps || samePixmaps(cache.pixmaps, pixmaps)))
-        return cache.pixbuf;
+    const at = cache.findIndex(c => c.px === px &&
+        (c.pixmaps === pixmaps || samePixmaps(c.pixmaps, pixmaps)));
+    if (at >= 0) {
+        const [hit] = cache.splice(at, 1);
+        cache.push(hit); // Most recently used last.
+        return hit.pixbuf;
+    }
     const pixbuf = pixmapsToPixbuf(pixmaps, px);
-    owner._pixmapCache = pixbuf ? {pixmaps, px, pixbuf} : null;
+    if (pixbuf) {
+        cache.push({pixmaps, px, pixbuf});
+        if (cache.length > 2)
+            cache.shift();
+    }
     return pixbuf;
 }
 
 /**
  * Pick the best icon for an item. App files are always read and checked by
  * us (never handed to St by path), within imageLoader's limits.
- * @param {object} owner  keeps the last pixmap conversion
+ * @param {object} owner  keeps the last two pixmap conversions
  * @param {number} px  the icon's size in device pixels
  * @returns {Promise<{gicon: Gio.Icon, symbolic: boolean, recolor: boolean}>}
  *   recolor: gicon is an app's own symbolic image, to be painted in the
@@ -430,6 +476,9 @@ class TrayButtonBase extends PanelMenu.Button {
         this._tooltipTimeout = 0;
 
         this.connect('notify::hover', () => this._onHover());
+        // Keyboard users get the tooltip too, when focus reaches the icon.
+        this.connect('key-focus-in', () => this._onKeyFocus(true));
+        this.connect('key-focus-out', () => this._onKeyFocus(false));
         this.connect('destroy', () => this._hideTooltip());
         this.applySpacing();
     }
@@ -447,9 +496,91 @@ class TrayButtonBase extends PanelMenu.Button {
         this.style = `-natural-hpadding: ${pad}px; -minimum-hpadding: ${pad}px;`;
     }
 
+    // The stage's key focus is asked directly: on GNOME 51,
+    // has_key_focus() says false even for the focused actor.
+    _hasFocus() {
+        return global.stage.get_key_focus() === this;
+    }
+
+    // GNOME 51 opens a button's menu on Return or Space with a key
+    // controller on the button, which sees keys before vfunc_event does. Put
+    // one of ours ahead of it, so those keys do what a left click does; it
+    // still handles the rest (the arrow key that opens the menu). Older
+    // GNOME has no such controller and sends keys to vfunc_event.
+    _takeKeysFirst() {
+        const theirs = this.menu?._keyController;
+        if (!Clutter.KeyController || !theirs || !this.get_actions().includes(theirs))
+            return;
+        const ours = new Clutter.KeyController();
+        ours.connect('key-press', () => {
+            const event = Clutter.get_current_event();
+            return event?.type() === Clutter.EventType.KEY_PRESS && this._onKeyPress(event)
+                ? Clutter.EVENT_STOP : Clutter.EVENT_PROPAGATE;
+        });
+        this.remove_action(theirs);
+        this.add_action(ours);
+        this.add_action(theirs);
+    }
+
+    /** Keys that act on the focused icon; true if `event` was one of them. */
+    _onKeyPress(event) {
+        if (!this._hasFocus())
+            return false;
+        const key = event.get_key_symbol();
+        if (key === Clutter.KEY_Return || key === Clutter.KEY_KP_Enter ||
+            key === Clutter.KEY_space) {
+            this._hideTooltip();
+            this._keyActivate(event);
+            return true;
+        }
+        const state = event.get_state();
+        if (key === Clutter.KEY_Menu ||
+            (key === Clutter.KEY_F10 && (state & Clutter.ModifierType.SHIFT_MASK) !== 0)) {
+            this._hideTooltip();
+            return this._keyMenu();
+        }
+        return false;
+    }
+
+    /** What Return, Space or Enter do: the same as a left click. */
+    _keyActivate() {}
+
+    /** What the Menu key or Shift+F10 do. True if there was something to do. */
+    _keyMenu() {
+        return false;
+    }
+
+    _onKeyFocus(focused) {
+        if (!focused) {
+            this._hideTooltip();
+            return;
+        }
+        if (this._settings.get_boolean('show-tooltips') && !this.menu?.isOpen)
+            this._showTooltip(true);
+    }
+
+    /** The tooltip text changed: update what is shown, and the spoken description. */
+    refreshTooltip() {
+        const text = this.tooltipText();
+        setAccessibleDescription(this, text);
+        if (!this._tooltip)
+            return;
+        if (!text) {
+            this._hideTooltip();
+            return;
+        }
+        this._tooltip.text = text;
+        this._placeTooltip();
+    }
+
     _onHover() {
         if (this.hover && this._settings.get_boolean('show-tooltips') && !this.menu?.isOpen) {
-            if (!this._tooltipTimeout) {
+            if (this._tooltip)
+                return;
+            if (GLib.get_monotonic_time() - _tooltipHiddenAt < TOOLTIP_WARM_US) {
+                // Another tooltip was just closed: no waiting.
+                this._showTooltip(true);
+            } else if (!this._tooltipTimeout) {
                 this._tooltipTimeout = GLib.timeout_add(GLib.PRIORITY_DEFAULT,
                     TOOLTIP_DELAY_MS, () => {
                         this._tooltipTimeout = 0;
@@ -462,9 +593,10 @@ class TrayButtonBase extends PanelMenu.Button {
         }
     }
 
-    _showTooltip() {
+    _showTooltip(instant = false) {
         const text = this.tooltipText();
-        if (!text || !this.hover || this.menu?.isOpen || !canInteract(this))
+        if (!text || !(this.hover || this._hasFocus()) || this.menu?.isOpen ||
+            !canInteract(this))
             return;
         if (!this._tooltip) {
             // Plain text only: app strings are never parsed as markup.
@@ -474,10 +606,14 @@ class TrayButtonBase extends PanelMenu.Button {
             Main.uiGroup.add_child(this._tooltip);
         }
         this._tooltip.text = text;
-        this._tooltip.opacity = 0;
         this._tooltip.show();
         this._placeTooltip();
-        this._tooltip.ease({opacity: 255, duration: 120, mode: Clutter.AnimationMode.EASE_OUT_QUAD});
+        if (instant) {
+            this._tooltip.opacity = 255;
+        } else {
+            this._tooltip.opacity = 0;
+            this._tooltip.ease({opacity: 255, duration: 120, mode: Clutter.AnimationMode.EASE_OUT_QUAD});
+        }
     }
 
     _placeTooltip() {
@@ -486,11 +622,29 @@ class TrayButtonBase extends PanelMenu.Button {
         const [x, y] = this.get_transformed_position();
         const [w, h] = this.get_transformed_size();
         const tw = Math.max(this._tooltip.width, this._tooltip.get_preferred_width(-1)[1]);
+        const th = Math.max(this._tooltip.height, this._tooltip.get_preferred_height(tw)[1]);
         const monitor = Main.layoutManager.findMonitorForActor(this);
-        let tx = Math.round(x + w / 2 - tw / 2);
-        if (monitor)
-            tx = Math.max(monitor.x + 4, Math.min(tx, monitor.x + monitor.width - tw - 4));
-        this._tooltip.set_position(tx, Math.round(y + h + 6));
+        const clamp = (v, lo, size, extent) => Math.max(lo + 4, Math.min(v, lo + extent - size - 4));
+        // A side panel (Dash to Panel can put the bar on the left or right):
+        // icons are much taller than wide, or the bar itself is.
+        const [pw, ph] = Main.panel.get_transformed_size();
+        const vertical = h > w * 1.5 || ph > pw;
+        let tx, ty;
+        if (vertical && monitor) {
+            const leftSide = x + w / 2 < monitor.x + monitor.width / 2;
+            tx = leftSide ? x + w + TOOLTIP_GAP : x - tw - TOOLTIP_GAP;
+            ty = clamp(Math.round(y + h / 2 - th / 2), monitor.y, th, monitor.height);
+        } else {
+            tx = Math.round(x + w / 2 - tw / 2);
+            ty = y + h + TOOLTIP_GAP;
+            if (monitor) {
+                tx = clamp(tx, monitor.x, tw, monitor.width);
+                // No room below (a bottom panel): show it above the icon.
+                if (ty + th > monitor.y + monitor.height - 4)
+                    ty = y - th - TOOLTIP_GAP;
+            }
+        }
+        this._tooltip.set_position(Math.round(tx), Math.round(ty));
     }
 
     _hideTooltip() {
@@ -501,6 +655,7 @@ class TrayButtonBase extends PanelMenu.Button {
         if (this._tooltip) {
             this._tooltip.destroy();
             this._tooltip = null;
+            _tooltipHiddenAt = GLib.get_monotonic_time();
         }
     }
 
@@ -525,8 +680,8 @@ export const TrayButton = GObject.registerClass({
         // while one is shown.
         this._tint = null;
         this._tintColor = null;
-        // The last pixmaps converted for this icon (see pixmapsPixbuf).
-        this._pixmapCache = null;
+        // The last two pixmaps converted for this icon (see pixmapsPixbuf).
+        this._pixmapCache = [];
 
         this._icon = new St.Icon({
             style_class: 'system-status-icon trayicons-icon',
@@ -534,6 +689,7 @@ export const TrayButton = GObject.registerClass({
         });
         this.add_child(this._icon);
         this.menu.actor.add_style_class_name('trayicons-menu');
+        this._takeKeysFirst();
         // With fractional scaling St draws icons at the monitor's scale,
         // not the theme's: load app images for that, again when it changes.
         this._icon.connect('resource-scale-changed', () => this.updateIcon());
@@ -566,7 +722,7 @@ export const TrayButton = GObject.registerClass({
             this._dbusMenu = null;
             // The icon's effects go with it.
             this._tint = null;
-            this._pixmapCache = null;
+            this._pixmapCache = [];
         });
         // The panel's text colour can change (overview, lock screen, theme).
         this._icon.connect('style-changed', () => this._updateTint());
@@ -575,6 +731,7 @@ export const TrayButton = GObject.registerClass({
         this._setupMenu();
         this.updateIcon();
         this.updateStatus();
+        setAccessibleDescription(this, this.tooltipText());
     }
 
     get trayKey() {
@@ -624,7 +781,7 @@ export const TrayButton = GObject.registerClass({
         // when there is no menu to show. Arrow keys and hovering never
         // activate.
         const key = byKey ? event.get_key_symbol() : 0;
-        const activates = this.has_key_focus() && (key === Clutter.KEY_Return ||
+        const activates = this._hasFocus() && (key === Clutter.KEY_Return ||
             key === Clutter.KEY_KP_Enter || key === Clutter.KEY_space);
         if (!this._dbusMenu) {
             if (activates)
@@ -654,7 +811,7 @@ export const TrayButton = GObject.registerClass({
             manager.activeMenu !== activeMenu)
             return;
         const stillWanted = byKey
-            ? this.has_key_focus()
+            ? this._hasFocus()
             : activeMenu?.isOpen && this._pointerOver(); // Hovered over from another menu.
         if (!stillWanted)
             return;
@@ -691,6 +848,11 @@ export const TrayButton = GObject.registerClass({
             break;
         case 'title':
             this.accessible_name = this.item.title || this.item.key;
+            // The tooltip falls back to the title.
+            this.refreshTooltip();
+            break;
+        case 'tooltip':
+            this.refreshTooltip();
             break;
         }
         this.emit('tray-changed', what);
@@ -827,9 +989,23 @@ export const TrayButton = GObject.registerClass({
         }
         if (this._press && this._pressEvent(event, type))
             return Clutter.EVENT_STOP;
+        if (type === Clutter.EventType.KEY_PRESS && this._onKeyPress(event))
+            return Clutter.EVENT_STOP;
         if (type === Clutter.EventType.SCROLL)
             return this._scroll(event);
         return Clutter.EVENT_PROPAGATE;
+    }
+
+    // Keys are read here, ahead of PanelMenu.Button's own handling, so that
+    // Return and Space do what a left click does instead of always toggling
+    // the menu.
+    _keyActivate() {
+        this._primary(true);
+    }
+
+    _keyMenu() {
+        this._toggleMenu(true);
+        return true;
     }
 
     // ---- Left click or drag -------------------------------------------
@@ -940,13 +1116,13 @@ export const TrayButton = GObject.registerClass({
             this._dragHandler?.dragEnd(this, false);
     }
 
-    async _primary() {
+    async _primary(byKey = false) {
         if (this.menu.isOpen) {
             this.menu.close();
             return;
         }
         if (this._settings.get_string('left-click-action') === 'menu' || this.item.itemIsMenu) {
-            this._toggleMenu();
+            this._toggleMenu(byKey);
             return;
         }
         const token = activationToken(this.item);
@@ -960,7 +1136,7 @@ export const TrayButton = GObject.registerClass({
         }
         finishActivation(token);
         if (!handled && canInteract(this))
-            this._toggleMenu();
+            this._toggleMenu(byKey);
     }
 
     _middle() {
@@ -979,12 +1155,15 @@ export const TrayButton = GObject.registerClass({
         }
     }
 
-    async _toggleMenu() {
+    async _toggleMenu(byKey = false) {
         if (this.menu.isOpen) {
             this.menu.close();
             return;
         }
         if (this._dbusMenu) {
+            const manager = Main.panel.menuManager;
+            const activeMenu = manager.activeMenu;
+            const startedAt = GLib.get_monotonic_time();
             let hasItems = false;
             try {
                 hasItems = await this._dbusMenu.prepare();
@@ -993,11 +1172,22 @@ export const TrayButton = GObject.registerClass({
             }
             // The app decides how long that took: the button may be gone,
             // the screen locked or the icon hidden meanwhile. Never open a
-            // menu then.
+            // menu then, nor one the user has long moved on from (a slow
+            // app) or after another menu was opened or closed.
             if (this._cancellable.is_cancelled() || !canInteract(this))
+                return;
+            if (manager.activeMenu !== activeMenu)
+                return;
+            // A slow app: open only if the user is still at the icon, so a
+            // menu never pops up long after they moved on.
+            if (GLib.get_monotonic_time() - startedAt > LATE_MENU_OPEN_US &&
+                !(byKey ? this._hasFocus() : this._pointerOver()))
                 return;
             if (hasItems) {
                 this.menu.open();
+                // As the shell does for menus opened from the keyboard.
+                if (byKey && this.menu.isOpen)
+                    this.menu.actor.navigate_focus(null, St.DirectionType.TAB_FORWARD, false);
                 return;
             }
         }
@@ -1053,7 +1243,14 @@ class LegacyTrayButton extends TrayButtonBase {
                 this._bin.set_child(null);
         });
 
+        // Titles can arrive after the icon: keep the spoken name current.
+        trayIcon.connectObject('notify::title', () => {
+            this.accessible_name = this.trayIcon.title || this.trayIcon.wm_class || 'Tray icon';
+            this.refreshTooltip();
+        }, this);
+
         this.updateIcon();
+        setAccessibleDescription(this, this.tooltipText());
     }
 
     get trayKey() {
@@ -1092,18 +1289,31 @@ class LegacyTrayButton extends TrayButtonBase {
 
     vfunc_event(event) {
         const type = event.type();
-        if (type === Clutter.EventType.BUTTON_RELEASE || type === Clutter.EventType.SCROLL) {
+        // Only button releases are clicks. Scrolling is not forwarded as a
+        // click (it would press a button), and is left to propagate.
+        if (type === Clutter.EventType.BUTTON_RELEASE) {
             this._hideTooltip();
-            try {
-                this.trayIcon.click(event);
-            } catch (e) {
-                debug('legacy click failed', e.message);
-            }
+            this._forwardClick(event);
             return Clutter.EVENT_STOP;
         }
         if (type === Clutter.EventType.BUTTON_PRESS)
             return Clutter.EVENT_STOP;
+        if (type === Clutter.EventType.KEY_PRESS && this._onKeyPress(event))
+            return Clutter.EVENT_STOP;
         return Clutter.EVENT_PROPAGATE;
+    }
+
+    _forwardClick(event) {
+        try {
+            this.trayIcon.click(event);
+        } catch (e) {
+            debug('legacy click failed', e.message);
+        }
+    }
+
+    // Return, Space or Enter: the tray icon takes key events as clicks.
+    _keyActivate(event) {
+        this._forwardClick(event);
     }
 });
 

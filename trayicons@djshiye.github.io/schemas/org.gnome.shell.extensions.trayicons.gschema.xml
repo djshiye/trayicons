@@ -11,11 +11,13 @@
       </choices>
       <default>'right'</default>
       <summary>Panel area that holds the tray</summary>
+      <description>Which part of the top bar holds the tray: left, center or right.</description>
     </key>
     <key name="tray-index" type="i">
       <range min="0" max="20"/>
       <default>0</default>
       <summary>Position of the tray inside its panel area (0 = first)</summary>
+      <description>How many other buttons in that part of the top bar come before the tray. 0 puts the tray first. Buttons the tray takes in from other extensions are not counted.</description>
     </key>
 
     <!-- Appearance -->
@@ -23,11 +25,13 @@
       <range min="12" max="32"/>
       <default>16</default>
       <summary>Icon size in pixels</summary>
+      <description>Width and height of each tray icon, in pixels.</description>
     </key>
     <key name="icon-spacing" type="i">
       <range min="0" max="16"/>
       <default>4</default>
       <summary>Horizontal padding on each side of an icon, in pixels</summary>
+      <description>Empty space on the left and right of every icon, in pixels. Also applies to other extensions' buttons the tray has taken in.</description>
     </key>
     <key name="icon-style" type="s">
       <choices>
@@ -43,16 +47,19 @@
       <range min="30" max="100"/>
       <default>100</default>
       <summary>Icon opacity in percent</summary>
+      <description>How solid icons look, from 30 (faint) to 100 (fully opaque).</description>
     </key>
     <key name="icon-brightness" type="i">
       <range min="-50" max="50"/>
       <default>0</default>
       <summary>Icon brightness adjustment in percent</summary>
+      <description>Makes icons lighter (above 0) or darker (below 0). 0 leaves them as they are.</description>
     </key>
     <key name="icon-contrast" type="i">
       <range min="-50" max="50"/>
       <default>0</default>
       <summary>Icon contrast adjustment in percent</summary>
+      <description>Makes icons punchier (above 0) or flatter (below 0). 0 leaves them as they are.</description>
     </key>
     <key name="group-style" type="s">
       <choices>
@@ -72,6 +79,7 @@
       </choices>
       <default>'activate'</default>
       <summary>What a left click does</summary>
+      <description>activate: open the app. menu: show the icon's menu. Apps that have no open action always show their menu.</description>
     </key>
     <key name="middle-click-action" type="s">
       <choices>
@@ -81,44 +89,54 @@
       </choices>
       <default>'secondary'</default>
       <summary>What a middle click does</summary>
+      <description>secondary: run the app's secondary action. menu: show the icon's menu. none: do nothing.</description>
     </key>
     <key name="scroll-enabled" type="b">
       <default>true</default>
       <summary>Forward mouse-wheel scrolling to apps</summary>
+      <description>When on, scrolling the mouse wheel over an icon is passed on to the app (for example to change the volume).</description>
     </key>
     <key name="show-tooltips" type="b">
       <default>true</default>
       <summary>Show the app's tooltip when hovering an icon</summary>
+      <description>When on, hovering an icon shows the app's name and status.</description>
     </key>
     <key name="hide-passive" type="b">
       <default>false</default>
       <summary>Hide icons that apps mark as passive (idle)</summary>
+      <description>Some apps mark their icon as passive when nothing is happening. When on, those icons are hidden until the app becomes active again.</description>
     </key>
     <key name="attention-highlight" type="b">
       <default>true</default>
       <summary>Highlight icons that need attention</summary>
+      <description>When on, an icon whose app wants your attention gets a soft glow behind it.</description>
     </key>
     <key name="legacy-tray" type="b">
       <default>true</default>
       <summary>Show legacy (XEmbed) tray icons from older X11 apps</summary>
+      <description>When on, icons from older X11 programs (some Wine apps, for example) are shown in the tray too.</description>
     </key>
 
     <!-- Per-icon management -->
     <key name="icon-order" type="as">
       <default>[]</default>
       <summary>Preferred icon order, by icon key</summary>
+      <description>The order you chose for the icons, as icon keys. Empty means the default order: apps in the order they started. Changed by the settings window and by dragging icons.</description>
     </key>
     <key name="hidden-icons" type="as">
       <default>[]</default>
       <summary>Icon keys that are never shown</summary>
+      <description>Icons in this list are never shown in the top bar.</description>
     </key>
     <key name="collapsed-icons" type="as">
       <default>[]</default>
       <summary>Icon keys that live in the overflow drawer</summary>
+      <description>Icons in this list are tucked into the drawer behind the small arrow button.</description>
     </key>
     <key name="overflow-expanded" type="b">
       <default>false</default>
       <summary>Whether the overflow drawer is open</summary>
+      <description>When on, the icons in the drawer are shown next to the arrow. Toggled by clicking the arrow.</description>
     </key>
     <key name="known-icons" type="as">
       <default>[]</default>
@@ -135,6 +153,7 @@
     <key name="debug-logging" type="b">
       <default>false</default>
       <summary>Write extra diagnostics to the system journal</summary>
+      <description>When on, the extension writes extra details to the system log. Turn it on only while looking into a problem.</description>
     </key>
   </schema>
 </schemalist>

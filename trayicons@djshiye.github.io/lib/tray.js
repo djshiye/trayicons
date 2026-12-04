@@ -17,7 +17,7 @@ import {
 } from './trayButton.js';
 import {gettext as _} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-import {ForeignIcon, NOT_TAKEN, NOT_TAKEN_PREFIXES} from './foreign.js';
+import {ForeignIcon, isNotTaken} from './foreign.js';
 import {Debouncer, cleanString, isIconName, debug, warn} from './util.js';
 
 const MAX_KNOWN_ICONS = 100;
@@ -67,6 +67,8 @@ export class Tray {
         this._legacyManager = null;
         this._drag = null; // {button, inDrawer, startKeys} while an icon is dragged
         this._knownWriter = new Debouncer(1500, () => this._writeKnownIcons());
+        this._knownCache = null;   // parsed known-icons, until the setting changes
+        this._placing = false;     // true while _placeBox moves our own box
 
         this._box = new St.BoxLayout({
             style_class: 'trayicons-box',
@@ -78,6 +80,9 @@ export class Tray {
         this._box.add_child(this._drawer.container);
 
         this._placeBox();
+        // Another extension (a dock or panel manager) may move the whole tray
+        // to a different parent: the buttons we took belong to the old one.
+        this._parentId = this._box.connect('parent-set', () => this._onParentSet());
 
         watcher.connectObject(
             'item-added', (_w, item) => this._addItem(item),
@@ -101,7 +106,8 @@ export class Tray {
             ['icon-contrast', () => this._forEach(b => b.updateEffects())],
             ['attention-highlight', () => this._forEach(b => b.updateStatus())],
             ['group-style', () => this._updateGroupStyle()],
-            ['icon-order', () => this._layout()],
+            ['icon-order', () => this._onOrderChanged()],
+            ['known-icons', () => (this._knownCache = null)],
             ['hidden-icons', () => this._layout()],
             ['collapsed-icons', () => this._layout()],
             ['overflow-expanded', () => this._layout()],
@@ -142,23 +148,42 @@ export class Tray {
         if (this._foreignBox && this._foreignBox !== target)
             this._releaseForeign();
         const parent = this._box.get_parent();
-        if (parent && parent !== target)
-            parent.remove_child(this._box);
-        // tray-index counts the area's other buttons, but not the ones the
-        // tray takes in (they are inside it once taken, outside before).
-        const others = target.get_children().filter(c =>
-            c !== this._box && !this._takeableRole(c));
-        const ref = others[Math.max(0, this._settings.get_int('tray-index'))];
-        let index = ref ? target.get_children().indexOf(ref) : target.get_n_children();
-        if (parent === target) {
-            if (target.get_children().indexOf(this._box) < index)
-                index--;
-            target.set_child_at_index(this._box, index);
-        } else {
-            target.insert_child_at_index(this._box, index);
+        this._placing = true;
+        try {
+            if (parent && parent !== target)
+                parent.remove_child(this._box);
+            // tray-index counts the area's other buttons, but not the ones the
+            // tray takes in (they are inside it once taken, outside before).
+            const others = target.get_children().filter(c =>
+                c !== this._box && !this._takeableRole(c));
+            const ref = others[Math.max(0, this._settings.get_int('tray-index'))];
+            let index = ref ? target.get_children().indexOf(ref) : target.get_n_children();
+            if (parent === target) {
+                if (target.get_children().indexOf(this._box) < index)
+                    index--;
+                target.set_child_at_index(this._box, index);
+            } else {
+                target.insert_child_at_index(this._box, index);
+            }
+        } finally {
+            this._placing = false;
         }
         if (!Main.sessionMode.isLocked)
             this._watchForeign(target);
+    }
+
+    // Our box got a new parent that we did not choose: let go of the buttons
+    // taken from the old one, and take from the new one instead.
+    _onParentSet() {
+        if (this._placing || !this._box)
+            return;
+        const parent = this._box.get_parent();
+        if (parent === this._foreignBox)
+            return;
+        this._releaseForeign();
+        if (parent && !Main.sessionMode.isLocked)
+            this._watchForeign(parent);
+        this._layout();
     }
 
     // ---- Other extensions' buttons -------------------------------------
@@ -190,7 +215,7 @@ export class Tray {
         for (const [role, button] of Object.entries(Main.panel.statusArea)) {
             if (button?.container !== container)
                 continue;
-            if (NOT_TAKEN.has(role) || NOT_TAKEN_PREFIXES.some(p => role.startsWith(p)))
+            if (isNotTaken(role))
                 return null;
             return role;
         }
@@ -211,6 +236,11 @@ export class Tray {
             const before = kids.indexOf(container) < kids.indexOf(this._box);
             const icon = new ForeignIcon(role, button, this);
             icon.before = before;
+            // Where it sat: right before its nearest neighbour that stays in
+            // the panel, so it can go back to the very same place.
+            icon.nextSibling = kids.slice(kids.indexOf(container) + 1).find(c =>
+                c === this._box ||
+                (!this._takeableRole(c) && ![...this._foreign.values()].some(f => f.container === c))) ?? null;
             icon.destroyId = container.connect('destroy', () => this._forgetForeign(icon));
             // Its extension may move it elsewhere itself: let it go then.
             icon.parentId = container.connect('parent-set', () => {
@@ -266,8 +296,7 @@ export class Tray {
             .sort((a, b) => kids.indexOf(a.container) - kids.indexOf(b.container));
         this._foreign.clear();
         const home = box && this._box?.get_parent() === box;
-        let before = home ? box.get_children().indexOf(this._box) : 0;
-        let after = before + 1;
+        let lastAfter = null; // the last one put after the tray, to keep their order
         this._movingForeign = true;
         for (const icon of icons) {
             const c = icon.container;
@@ -280,13 +309,18 @@ export class Tray {
             }
             const show = icon.wantVisible;
             c.get_parent()?.remove_child(c);
-            if (!home) {
+            const next = icon.nextSibling;
+            // Only compared, never called: the neighbour may be destroyed.
+            if (next && box.get_children().includes(next)) {
+                // Back right before the neighbour it had.
+                box.insert_child_below(c, next);
+            } else if (!home) {
                 box.add_child(c);
             } else if (icon.before) {
-                box.insert_child_at_index(c, before++);
-                after++;
+                box.insert_child_below(c, this._box);
             } else {
-                box.insert_child_at_index(c, after++);
+                box.insert_child_above(c, lastAfter ?? this._box);
+                lastAfter = c;
             }
             c.visible = show; // being added showed it
         }
@@ -334,7 +368,9 @@ export class Tray {
         button.add_child(this._drawerIcon);
         button.connect('event', (_a, event) => {
             const t = event.type();
-            if (t === Clutter.EventType.BUTTON_PRESS || t === Clutter.EventType.TOUCH_BEGIN) {
+            const primary = t === Clutter.EventType.BUTTON_PRESS &&
+                event.get_button() === Clutter.BUTTON_PRIMARY;
+            if (primary || t === Clutter.EventType.TOUCH_BEGIN) {
                 this._settings.set_boolean('overflow-expanded',
                     !this._settings.get_boolean('overflow-expanded'));
                 return Clutter.EVENT_STOP;
@@ -343,7 +379,8 @@ export class Tray {
         });
         button.connect('key-press-event', (_a, event) => {
             const sym = event.get_key_symbol();
-            if (sym === Clutter.KEY_Return || sym === Clutter.KEY_space) {
+            if (sym === Clutter.KEY_Return || sym === Clutter.KEY_KP_Enter ||
+                sym === Clutter.KEY_space) {
                 this._settings.set_boolean('overflow-expanded',
                     !this._settings.get_boolean('overflow-expanded'));
                 return Clutter.EVENT_STOP;
@@ -368,10 +405,12 @@ export class Tray {
         const button = new TrayButton(item, this._settings);
         button.dragHandler = this;
         button.connect('tray-changed', (_b, what) => {
-            if (what === 'title' || what === 'status')
+            // Only a status change can show or hide an icon; a new title
+            // only needs saving for the settings window.
+            if (what === 'status')
                 this._layout();
-            if (what === 'title')
-                this._knownWriter.schedule();
+            else if (what === 'title')
+                this._scheduleKnown();
         });
         this._addButton(item.uniqueKey, button);
     }
@@ -424,6 +463,27 @@ export class Tray {
             if (!live.has(key))
                 this._arrival.delete(key);
         }
+    }
+
+    // Saving known-icons is already booked when the writer is pending.
+    _scheduleKnown() {
+        if (!this._knownWriter.pending)
+            this._knownWriter.schedule();
+    }
+
+    // "Reset order" empties icon-order: the order then comes from the stored
+    // known-icons list, so put that back to the order the apps arrived in.
+    _onOrderChanged() {
+        if (this._settings.get_strv('icon-order').length === 0)
+            this._writeKnownIcons(false, true);
+        this._layout();
+    }
+
+    /** True when the tray (or the box holding it) stacks icons top to bottom. */
+    _isVertical() {
+        const v = a => !!a && (a.orientation === Clutter.Orientation.VERTICAL ||
+            a.vertical === true);
+        return v(this._box) || v(this._box?.get_parent());
     }
 
     /** Tray buttons and taken extension buttons. */
@@ -502,12 +562,17 @@ export class Tray {
                 b.menu?.close?.();
         }
 
+        // An extension's button that its own extension hides does not count.
         const anyInDrawer = drawerItems.some(b =>
-            !(hidePassive && b.item?.status === 'Passive'));
+            !(hidePassive && b.item?.status === 'Passive') &&
+            !(b.setShown && !b.wantVisible));
         this._drawer.container.visible = anyInDrawer;
-        this._drawerIcon.icon_name = expanded ? 'pan-end-symbolic' : 'pan-start-symbolic';
+        const vertical = this._isVertical();
+        this._drawerIcon.icon_name = vertical
+            ? (expanded ? 'pan-down-symbolic' : 'pan-up-symbolic')
+            : (expanded ? 'pan-end-symbolic' : 'pan-start-symbolic');
         this._drawer.accessible_name = expanded ? _('Hide extra tray icons') : _('Show more tray icons');
-        this._knownWriter.schedule();
+        this._scheduleKnown();
     }
 
     // ---- Dragging icons to a new place --------------------------------
@@ -550,8 +615,7 @@ export class Tray {
             return;
         // Dash to Panel and others can put the top bar on a screen side,
         // which stacks the tray from top to bottom.
-        const vertical = this._box.orientation === Clutter.Orientation.VERTICAL ||
-            this._box.vertical === true;
+        const vertical = this._isVertical();
         const rtl = !vertical && this._box.get_text_direction() === Clutter.TextDirection.RTL;
         const pos = vertical ? stageY : stageX;
         // How many icons the pointer has passed, in reading order.
@@ -632,6 +696,8 @@ export class Tray {
 
     /** The stored known-icons entries that parse, in their stored order. */
     _readKnownIcons() {
+        if (this._knownCache)
+            return this._knownCache;
         const entries = [];
         for (const raw of this._settings.get_strv('known-icons')) {
             try {
@@ -640,16 +706,25 @@ export class Tray {
                     entries.push(e);
             } catch {}
         }
+        this._knownCache = entries;
         return entries;
     }
 
     // allInactive: the tray is going away, so no app counts as running.
-    _writeKnownIcons(allInactive = false) {
+    // byArrival: sort running apps in the order they arrived, then the others
+    // as stored (used when the user resets the order).
+    _writeKnownIcons(allInactive = false, byArrival = false) {
         if (!this._settings)
             return;
         const old = this._settings.get_strv('known-icons');
         const stored = this._readKnownIcons();
-        const rank = this._ranker(stored.map(e => e.key));
+        const storedKeys = stored.map(e => e.key);
+        const live = new Set(this._icons().map(b => b.trayKey));
+        const rank = byArrival
+            ? key => (live.has(key)
+                ? this._arrival.get(key) ?? 0
+                : Number.MAX_SAFE_INTEGER / 2 + Math.max(0, storedKeys.indexOf(key)))
+            : this._ranker(storedKeys);
 
         // Every app seen so far, in top-bar order. Apps that are not running
         // keep their place, so they come back to it when they start again.
@@ -680,9 +755,11 @@ export class Tray {
         }
         const sorted = [...entries.values()].sort((a, b) => a.rank - b.rank);
         // Over the cap, forget the last apps that are not running.
+        let forgot = false;
         while (sorted.length > MAX_KNOWN_ICONS) {
             const i = sorted.findLastIndex(e => !e.active);
             sorted.splice(i >= 0 ? i : sorted.length - 1, 1);
+            forgot = true;
         }
 
         // A new title alone is not worth a write (some apps change theirs
@@ -691,8 +768,20 @@ export class Tray {
         const text = (e, title) => JSON.stringify(
             {key: e.key, title, iconName: e.iconName, active: e.active});
         const wanted = sorted.map(e => text(e, titles.get(e.key) || e.title));
-        if (JSON.stringify(old) !== JSON.stringify(wanted))
+        if (byArrival ? JSON.stringify(old) !== JSON.stringify(sorted.map(e => text(e, e.title)))
+            : JSON.stringify(old) !== JSON.stringify(wanted))
             this._settings.set_strv('known-icons', sorted.map(e => text(e, e.title)));
+
+        // Forgotten apps leave no hidden/drawer marks behind.
+        if (forgot) {
+            const known = new Set(sorted.map(e => e.key));
+            for (const name of ['hidden-icons', 'collapsed-icons']) {
+                const list = this._settings.get_strv(name);
+                const kept = list.filter(k => known.has(k));
+                if (kept.length !== list.length)
+                    this._settings.set_strv(name, kept);
+            }
+        }
     }
 
     // ---- Legacy XEmbed tray -------------------------------------------
@@ -757,6 +846,7 @@ export class Tray {
     destroy() {
         this._drag?.button.cancelPress();
         this._drag = null;
+        this._box.disconnect(this._parentId);
         // Save the order and titles once while the buttons are still here,
         // with nothing marked as running: the tray is off from now on.
         this._knownWriter.cancel();

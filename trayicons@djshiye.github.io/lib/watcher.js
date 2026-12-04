@@ -133,7 +133,8 @@ export class StatusNotifierWatcher extends EventEmitter {
         super();
         this._conn = Gio.DBus.session;
         this._items = new Map();    // uniqueKey -> StatusNotifierItem
-        // uniqueKey -> {owner, name, pid, appId, gone} for items being set up
+        // uniqueKey -> {owner, name, pid, appId, gone, item, retry} for items
+        // being set up
         this._pending = new Map();
         // Registration rate limits: sender -> bucket, and one for everyone.
         this._buckets = new Map();
@@ -164,6 +165,7 @@ export class StatusNotifierWatcher extends EventEmitter {
             (_c, _s, _p, _i, _sig, params) => {
                 const [name, oldOwner, newOwner] = params.deepUnpack();
                 if (oldOwner && !newOwner) {
+                    // Unique names are never reused, so its allowance can go.
                     this._buckets.delete(name);
                     this._onNameVanished(name);
                 }
@@ -186,11 +188,6 @@ export class StatusNotifierWatcher extends EventEmitter {
 
     RegisterStatusNotifierItemAsync([service], invocation) {
         const sender = invocation.get_sender();
-        if (!this._takeToken(sender)) {
-            invocation.return_dbus_error('org.freedesktop.DBus.Error.LimitsExceeded',
-                'Too many StatusNotifierItem registrations, try again later');
-            return;
-        }
         let busName, path;
 
         if (typeof service === 'string' && service.startsWith('/')) {
@@ -202,9 +199,19 @@ export class StatusNotifierWatcher extends EventEmitter {
             path = DEFAULT_ITEM_PATH;
         }
 
-        if (!isBusName(busName) || !isObjectPath(path)) {
+        // Cheap checks first: junk calls must not use up the shared
+        // allowance that real apps need. A unique name that is not the
+        // caller's would be refused later anyway (see _addItem).
+        if (!isBusName(busName) || !isObjectPath(path) ||
+            (busName.startsWith(':') && busName !== sender)) {
             invocation.return_dbus_error('org.freedesktop.DBus.Error.InvalidArgs',
                 'Invalid StatusNotifierItem service');
+            return;
+        }
+
+        if (!this._takeToken(sender)) {
+            invocation.return_dbus_error('org.freedesktop.DBus.Error.LimitsExceeded',
+                'Too many StatusNotifierItem registrations, try again later');
             return;
         }
 
@@ -302,8 +309,15 @@ export class StatusNotifierWatcher extends EventEmitter {
             existing.reload();
             return;
         }
-        if (this._pending.has(uniqueKey))
+        const pending = this._pending.get(uniqueKey);
+        if (pending) {
+            // The one being set up is already doomed (its app hid the item
+            // and showed it again): try again once it has been dropped.
+            // Only the latest request is kept, so this can't pile up.
+            if (pending.gone)
+                pending.retry = [name, path, sender];
             return;
+        }
         if (this._items.size + this._pending.size >= LIMITS.MAX_ITEMS) {
             warn(`too many tray items, ignoring ${uniqueKey}`);
             return;
@@ -311,11 +325,14 @@ export class StatusNotifierWatcher extends EventEmitter {
 
         // Reserve the slot at once, so a vanishing owner is noticed while
         // the item is set up (see _onNameVanished).
-        const entry = {owner, name, pid: null, appId: null, gone: false};
+        const entry = {owner, name, pid: null, appId: null, gone: false, item: null, retry: null};
         this._pending.set(uniqueKey, entry);
         const drop = (item = null) => {
             item?.destroy();
-            this._pending.delete(uniqueKey);
+            if (this._pending.get(uniqueKey) === entry)
+                this._pending.delete(uniqueKey);
+            if (entry.retry && !this._destroyed)
+                this._addItem(...entry.retry);
         };
 
         // One app can't take every slot, however many connections it opens:
@@ -333,6 +350,8 @@ export class StatusNotifierWatcher extends EventEmitter {
         }
 
         const item = new StatusNotifierItem(this._conn, owner, path, name, app);
+        // Kept on the entry so destroy() can stop it while it loads.
+        entry.item = item;
         try {
             await item.init();
         } catch (e) {
@@ -346,13 +365,27 @@ export class StatusNotifierWatcher extends EventEmitter {
             drop(item);
             return;
         }
-        this._pending.delete(uniqueKey);
         item.pid = entry.pid;
         item.appId = entry.appId;
 
         // Two running apps may look alike (same generic Id and no title):
         // give the second one its own key so settings apply to one app only.
         const base = item.baseKey();
+        // An old item with that key may be a leftover of the same app whose
+        // connection is already gone (its NameOwnerChanged is still on the
+        // way): drop it so the new one keeps the plain key and its settings.
+        // A live one stays; one process may own two icons.
+        for (const old of [...this._items.values()]) {
+            if (old.key !== base)
+                continue;
+            if (!await this._hasOwner(old.busName))
+                this._removeItem(old);
+        }
+        if (this._destroyed || entry.gone) {
+            drop(item);
+            return;
+        }
+        this._pending.delete(uniqueKey);
         const taken = new Set([...this._items.values()].map(i => i.key));
         let key = base;
         for (let n = 2; taken.has(key); n++)
@@ -382,6 +415,17 @@ export class StatusNotifierWatcher extends EventEmitter {
             return false;
         debug(`too many tray items from ${entry.owner} (pid ${entry.pid}), ignoring one`);
         return true;
+    }
+
+    /** Whether a unique name is still on the bus (true when unsure). */
+    async _hasOwner(name) {
+        try {
+            const reply = await this._callAsync(DBUS, '/org/freedesktop/DBus', DBUS,
+                'NameHasOwner', new GLib.Variant('(s)', [name]), '(b)');
+            return reply.get_child_value(0).get_boolean();
+        } catch {
+            return true;
+        }
     }
 
     /** The process id behind a bus connection, or null. */
@@ -555,6 +599,13 @@ export class StatusNotifierWatcher extends EventEmitter {
         this._cancellable.cancel();
         for (const item of [...this._items.values()])
             this._removeItem(item);
+        // Items still loading would otherwise outlive the watcher.
+        for (const entry of this._pending.values()) {
+            entry.gone = true;
+            entry.retry = null;
+            entry.item?.destroy();
+        }
+        this._pending.clear();
         if (this._ownId)
             Gio.bus_unown_name(this._ownId);
         this._ownId = 0;

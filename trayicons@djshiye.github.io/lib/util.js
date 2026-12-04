@@ -95,18 +95,30 @@ export function isPeerGone(e) {
 
 /**
  * A tiny debouncer bound to GLib's main loop.
- * Call schedule() any number of times; fn runs once after `ms` of quiet.
+ * Call schedule() any number of times; fn runs once after `ms` of quiet,
+ * or at the latest `maxWait` ms after the first unanswered call, so a
+ * steady stream of calls (an animated icon, a progress label) still gets
+ * through instead of being pushed back for ever.
  */
 export class Debouncer {
-    constructor(ms, fn) {
+    constructor(ms, fn, maxWait = ms * 4) {
         this._ms = ms;
         this._fn = fn;
+        this._maxWait = Math.max(ms, maxWait);
         this._id = 0;
+        this._since = 0;
     }
 
     schedule() {
-        if (this._id)
+        const now = GLib.get_monotonic_time();
+        if (this._id) {
+            // Past the maximum wait: leave the timeout that is already set.
+            if (now - this._since >= (this._maxWait - this._ms) * 1000)
+                return;
             GLib.source_remove(this._id);
+        } else {
+            this._since = now;
+        }
         this._id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, this._ms, () => {
             this._id = 0;
             this._fn();

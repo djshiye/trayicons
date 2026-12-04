@@ -12,9 +12,9 @@ Apps that aren't running right now stay on the list, so you can set them up befo
 | Setting | What it does |
 | --- | --- |
 | **Show / In drawer / Hide** | *Show* puts the icon in the top bar. *In drawer* tucks it behind the small arrow at the start of the tray; click the arrow to open or close the drawer. *Hide* never shows it. |
-| **Move left / Move right** (the arrow buttons) | Changes where the icon sits. The order is kept when the app restarts. |
-| **Reset order and visibility** | Shows every icon again, in the order apps started. |
-| **Forget apps that are not running** | Clears them from the list. They come back the next time they start. |
+| **Move earlier / Move later** (the arrow buttons) | Swaps the icon with the next one in the same place (top bar or drawer), so every click shows. The order is kept when the app restarts. |
+| **Reset order and visibility** | Shows every icon again and puts them back in the order the apps started (running apps first). |
+| **Forget apps that are not running** | Clears them from the list, along with any hide or drawer choice made for them. They come back the next time they start. |
 
 You can also drag an icon in the top bar: press it, move it left or right, and let go. The new place is saved the same way, and kept after a restart or a new login. Press Esc while dragging to put it back. Icons in the drawer can be dragged among themselves while the drawer is open.
 
@@ -31,6 +31,8 @@ Other extensions' icons that sit next to the tray (a clipboard manager, an exten
 | **Icon style** | *Original colours*; *Symbolic*, which uses the monochrome version of an icon when your icon theme has one, so it matches the rest of the top bar (icons without one turn grey); or *Greyscale* for every icon. | Original colours |
 | **Opacity, Brightness, Contrast** | Fine-tune how icons look, for example to calm down a very bright icon on a light panel. | 100%, 0%, 0% |
 | **Background** | *None*, or *Glass pill*: a soft translucent rounded background behind the whole tray, made for translucent and blurred panels such as Fedora Glass. | None |
+
+Below the table, **Reset appearance** puts every setting on this page back to its default; the Icons page is left alone.
 
 ## Behavior
 
