@@ -17,6 +17,12 @@
   padding: 0;
 }
 
+/* Fade between states (hover, attention) instead of snapping. Hover colours
+   themselves come from the shell theme's .panel-button rules. */
+.trayicons-button {
+  transition-duration: 150ms;
+}
+
 /* Warm glow behind apps that need attention. */
 .trayicons-button.trayicons-attention {
   background-color: rgba(246, 211, 45, 0.28);

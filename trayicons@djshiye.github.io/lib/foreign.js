@@ -7,6 +7,8 @@
 import Clutter from 'gi://Clutter';
 import St from 'gi://St';
 
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+
 import {debug} from './util.js';
 
 // GNOME's own indicators, and buttons other extensions place on purpose
@@ -17,6 +19,21 @@ export const NOT_TAKEN = new Set([
     'a11y', 'keyboard', 'dwellClick', 'screenRecording', 'screenSharing',
     'spawn',
 ]);
+
+/**
+ * True for a status-area role the tray never takes: the lists above, and
+ * anything the session itself puts in the panel (it varies by GNOME version
+ * and session mode, so the shell's own list is read too).
+ */
+export function isNotTaken(role) {
+    if (NOT_TAKEN.has(role) || NOT_TAKEN_PREFIXES.some(p => role.startsWith(p)))
+        return true;
+    const panel = Main.sessionMode?.panel;
+    const own = panel && typeof panel === 'object'
+        ? Object.values(panel).flatMap(a => (Array.isArray(a) ? a : []))
+        : [];
+    return own.includes(role);
+}
 
 /** True while the left mouse button is held down. */
 function primaryHeld(event) {
@@ -35,6 +52,8 @@ export class ForeignIcon {
         this.container = button.container;
         this.trayKey = `ext:${role}`;
         this.item = null;
+        this.before = true;      // set by the tray: was it before the tray in its box?
+        this.nextSibling = null; // set by the tray: the actor it sat in front of
         this._handler = handler;
         this._press = null;
         this._savedStyle = button.style;

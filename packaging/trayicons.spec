@@ -83,6 +83,13 @@ test -x %{buildroot}%{_bindir}/trayicons-enable
 %{_licensedir}/%{name}
 
 %changelog
+* Fri Dec 04 2026 Dino Klisura <115914552+djshiye@users.noreply.github.com> - 1.3-1
+- Keyboard: Enter or Space opens the app, Menu or Shift+F10 opens its menu, tooltips show on focus
+- Animated and busy icons keep updating; apps that hide and show their icon quickly keep it
+- Faster and lighter: fewer D-Bus reads, smaller icon memory, menus update only what changed
+- Settings update in place, arrows always move an icon, Reset really restores the start order
+- Extension buttons go back exactly where they were when Tray Icons is turned off
+
 * Thu Dec 03 2026 Dino Klisura <115914552+djshiye@users.noreply.github.com> - 1.2-1
 - Other extensions' top-bar icons join the tray: same spacing, drag to rearrange
 - Dragging works on side panels (Dash to Panel on the left or right)

@@ -24,6 +24,7 @@ const T_PROPS_UPDATED = new GLib.VariantType('(a(ia{sv})a(ias))');
 const PROP_TYPES = {
     'label': 's', 'type': 's', 'icon-name': 's', 'toggle-type': 's',
     'children-display': 's', 'enabled': 'b', 'visible': 'b', 'toggle-state': 'i',
+    'accessible-desc': 's',
 };
 const MAX_PROPS = 64;
 const MAX_NAME_BYTES = 64;
@@ -43,6 +44,13 @@ const ICON_DATA_MAX_SIDE = 128;
 // Only this many rows of a menu show their icon-data, so a menu can't make
 // St decode hundreds of images at once. Later rows fall back to icon-name.
 const MAX_ICON_DATA_ROWS = 100;
+// A GetLayout reply that a signal made stale is dropped and fetched again,
+// but at most this many times in a row: an app that changes its menu without
+// pause still gets the latest reply we have shown.
+const MAX_STALE_DROPS = 2;
+// GNOME 46-51 have no mixed ornament: an indeterminate toggle shows as
+// unchecked there, and uses one if a later GNOME adds it.
+const MIXED_ORNAMENT = PopupMenu.Ornament.MIXED;
 
 /** a{sv} -> plain object with only the properties we use, type-checked. */
 function readProps(dict) {
@@ -154,6 +162,15 @@ function setItemIcon(item, gicon) {
         item.icon.gicon = gicon;
 }
 
+/** Set the text a screen reader reads after the name (St has no property for it). */
+function setAccessibleDescription(actor, text) {
+    try {
+        actor.get_accessible()?.set_description(text);
+    } catch {
+        // No accessibility support on this actor: nothing to set.
+    }
+}
+
 /**
  * True when key focus is on something inside `actor`, other than `actor`
  * itself: a rebuild destroys it, and the keyboard user would be left with
@@ -180,6 +197,13 @@ export class DBusMenu {
         this._dirty = true;
         this._items = new Map(); // id -> entry for each row shown (_createItem)
         this._dirtyParents = new Set();
+        // GetLayout(0) in flight (one at a time), whether another is wanted
+        // after it, and a count of layout signals to spot stale replies.
+        this._refreshing = null;
+        this._refreshAgain = false;
+        this._layoutGen = 0;
+        // Whether the app was told the root menu opened (so it gets 'closed').
+        this._openSent = false;
         this._pendingProps = []; // ItemsPropertiesUpdated bodies to apply
         // Rows that exist now, in the root and all submenus. Each GetLayout
         // reply is capped, but refreshing submenus one by one is not, so the
@@ -192,10 +216,12 @@ export class DBusMenu {
             (_c, _s, _p, _i, signal, params) => this._onSignal(signal, params));
 
         this._openId = menu.connect('open-state-changed', (_m, open) => {
-            if (open)
+            if (open) {
                 this.onOpened();
-            else
+            } else if (this._openSent) {
+                this._openSent = false;
                 this._event(0, 'closed');
+            }
         });
     }
 
@@ -252,6 +278,7 @@ export class DBusMenu {
     /** The children of `parent` changed (0 is the whole menu). */
     _layoutChanged(parent) {
         this._dirty = true;
+        this._layoutGen++;
         if (!this._menu.isOpen) {
             // The next open fetches the whole menu anyway. Keep nothing, so
             // a stream of signals can't make anything grow.
@@ -304,20 +331,24 @@ export class DBusMenu {
             this._dirty = true;
             return;
         }
-        if (parents.includes(0) || parents.some(id => !this._items.get(id)?.submenu) ||
-            !this._applyProps(props)) {
+        // Rows whose kind changed ask for their own submenu to be rebuilt,
+        // which leaves the other open submenus alone.
+        const rebuilds = new Set();
+        if (parents.includes(0) || !this._applyProps(props, rebuilds) ||
+            parents.some(id => !this._items.get(id)?.submenu)) {
             await this.refresh();
             return;
         }
-        for (const id of parents)
+        for (const id of new Set([...parents, ...rebuilds]))
             await this._refreshSubmenu(id);
     }
 
     /**
      * Apply ItemsPropertiesUpdated bodies to the rows we show. Returns false
-     * when some change needs a rebuild instead.
+     * when some change needs a rebuild of the whole menu instead. A change
+     * that only needs one submenu rebuilt adds that submenu's id to `rebuilds`.
      */
-    _applyProps(bodies) {
+    _applyProps(bodies, rebuilds) {
         for (const params of bodies) {
             if (countEntries(params) > LIMITS.MAX_MENU_ITEMS)
                 return false;
@@ -325,22 +356,26 @@ export class DBusMenu {
             for (let i = 0; i < updated.n_children(); i++) {
                 const e = updated.get_child_value(i);
                 const id = e.get_child_value(0).get_int32();
-                if (!this._updateItem(id, readProps(e.get_child_value(1)), []))
+                if (!this._updateItem(id, readProps(e.get_child_value(1)), [], rebuilds))
                     return false;
             }
             const removed = params.get_child_value(1);
             for (let i = 0; i < removed.n_children(); i++) {
                 const e = removed.get_child_value(i);
                 const names = readNames(e.get_child_value(1));
-                if (!names || !this._updateItem(e.get_child_value(0).get_int32(), {}, names))
+                if (!names || !this._updateItem(e.get_child_value(0).get_int32(), {}, names, rebuilds))
                     return false;
             }
         }
         return true;
     }
 
-    /** Set and unset properties of one row. False if that needs a rebuild. */
-    _updateItem(id, set, unset) {
+    /**
+     * Set and unset properties of one row. False if that needs the whole
+     * menu rebuilt; a row inside a submenu we know instead adds that
+     * submenu to `rebuilds` (and is left as it is until then).
+     */
+    _updateItem(id, set, unset, rebuilds) {
         const entry = this._items.get(id);
         if (!entry || entry.destroyed)
             return false;
@@ -348,8 +383,13 @@ export class DBusMenu {
         const p = {...old, ...set};
         for (const name of unset)
             delete p[name];
-        if (rowKind(p, entry.hasChildren, entry.depth) !== entry.kind)
+        if (rowKind(p, entry.hasChildren, entry.depth) !== entry.kind) {
+            if (entry.parentId !== 0 && this._items.get(entry.parentId)?.submenu) {
+                rebuilds.add(entry.parentId);
+                return true;
+            }
             return false;
+        }
         const iconChanged = 'icon-data' in set || unset.includes('icon-data') ||
             p['icon-name'] !== old['icon-name'];
         entry.props = storedProps(p);
@@ -371,7 +411,6 @@ export class DBusMenu {
     }
 
     async _prepare() {
-        this._event(0, 'opened');
         const needUpdate = await this._aboutToShow(0);
         if (this._destroyed)
             return false;
@@ -389,65 +428,97 @@ export class DBusMenu {
      * another panel menu): bring it up to date unless that just happened.
      */
     onOpened() {
+        // Told now, when it really opens, not when we only prepared it.
+        this._openSent = true;
+        this._event(0, 'opened');
         const recent = GLib.get_monotonic_time() - (this._preparedAt ?? 0) < 1000 * 1000;
         if (!this._preparing && !recent)
             this.prepare().catch(() => {});
     }
 
-    /** Load the menu once in the background, so the keyboard can open it. */
-    preload() {
-        if (this._dirty && !this._preparing)
-            this.refresh().catch(() => {});
+    /**
+     * Fetch the whole menu and rebuild it. Only one GetLayout is in flight:
+     * a call made meanwhile asks for one more fetch after it, and every
+     * caller waits for the last.
+     */
+    refresh() {
+        if (this._refreshing) {
+            this._refreshAgain = true;
+            return this._refreshing;
+        }
+        this._refreshing = this._refreshLoop().finally(() => {
+            this._refreshing = null;
+        });
+        return this._refreshing;
     }
 
-    async refresh() {
+    async _refreshLoop() {
+        let drops = 0;
+        do {
+            this._refreshAgain = false;
+            const stale = await this._refreshOnce(drops < MAX_STALE_DROPS);
+            drops = stale ? drops + 1 : 0;
+            if (stale)
+                this._refreshAgain = true;
+        } while (this._refreshAgain && !this._destroyed);
+    }
+
+    /** One GetLayout. Returns true if the reply was dropped as stale. */
+    async _refreshOnce(mayDrop) {
         // The reply covers every change announced before this point. Later
         // ones mark the menu dirty again or wait in the queues.
         this._dirty = false;
         this._dirtyParents.clear();
         this._pendingProps = [];
+        const gen = this._layoutGen;
         let root;
         try {
             root = await this._getLayout(0);
         } catch (e) {
             this._dirty = true;
             debug('GetLayout failed', e.message);
-            return;
+            return false;
         }
         if (this._destroyed)
-            return;
+            return false;
+        // A layout signal came while we waited: this reply may predate it.
+        if (mayDrop && gen !== this._layoutGen)
+            return true;
         const refocus = this._menu.isOpen && focusInside(this._menu.actor);
         this._items.clear();
         this._menu.removeAll();
-        this._fill(this._menu, root.children, 0);
+        this._fill(this._menu, root.children, 0, 0);
         if (refocus && this._menu.isOpen)
             this._menu.actor.navigate_focus(null, St.DirectionType.TAB_FORWARD, false);
+        return false;
     }
 
     async _refreshSubmenu(id) {
         const entry = this._items.get(id);
         if (!entry?.submenu)
             return;
+        // Only the newest request for this submenu may fill it.
+        const gen = entry.layoutGen = (entry.layoutGen ?? 0) + 1;
         let node;
         try {
             node = await this._getLayout(id);
         } catch {
             return;
         }
-        if (this._destroyed || entry.destroyed)
+        if (this._destroyed || entry.destroyed || entry.layoutGen !== gen)
             return;
         const menu = entry.item.menu;
         const refocus = menu.isOpen && focusInside(menu.actor);
         menu.removeAll();
-        this._fill(menu, node.children, entry.depth + 1);
+        this._fill(menu, node.children, entry.depth + 1, id);
         if (refocus && menu.isOpen)
             menu.actor.navigate_focus(null, St.DirectionType.TAB_FORWARD, false);
     }
 
-    _fill(menu, nodes, depth) {
+    _fill(menu, nodes, depth, parentId) {
         const entries = [];
         for (const node of nodes) {
-            const entry = this._createItem(node, depth);
+            const entry = this._createItem(node, depth, parentId);
             if (entry) {
                 menu.addMenuItem(entry.item);
                 entries.push(entry);
@@ -463,7 +534,7 @@ export class DBusMenu {
         }
     }
 
-    _createItem(node, depth) {
+    _createItem(node, depth, parentId) {
         // No closure below may use `node` or `p`: that would keep the parsed
         // reply, icon-data bytes included, alive as long as the row.
         const id = node.id;
@@ -481,7 +552,7 @@ export class DBusMenu {
             item = new PopupMenu.PopupSeparatorMenuItem();
         } else if (submenu) {
             item = new PopupMenu.PopupSubMenuMenuItem('', hasIcon(p));
-            this._fill(item.menu, node.children, depth + 1);
+            this._fill(item.menu, node.children, depth + 1, id);
         } else {
             item = hasIcon(p)
                 ? new PopupMenu.PopupImageMenuItem('', null)
@@ -489,7 +560,7 @@ export class DBusMenu {
         }
 
         const entry = {
-            item, kind, submenu, hasChildren, depth, iconData,
+            item, kind, submenu, hasChildren, depth, parentId, iconData,
             toggle: kind.startsWith('item') ? toggleType(p) : '',
             props: storedProps(p),
             destroyed: false,
@@ -513,8 +584,10 @@ export class DBusMenu {
     _watchSubmenu(id, entry) {
         const menu = entry.item.menu;
         menu.connect('open-state-changed', async (_m, open) => {
-            if (!open)
+            if (!open) {
+                this._event(id, 'closed');
                 return;
+            }
             if (entry.justPrepared) {
                 entry.justPrepared = false; // The open below already told it.
                 return;
@@ -557,9 +630,16 @@ export class DBusMenu {
         const item = entry.item;
         item.label.text = stripMnemonic(p.label ?? '');
         item.setSensitive(p.enabled !== false);
+        // Plain text for screen readers, like the label.
+        setAccessibleDescription(item, p['accessible-desc'] ?? '');
         if (entry.toggle) {
             const mark = entry.toggle === 'checkmark' ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.DOT;
-            item.setOrnament(p['toggle-state'] === 1 ? mark : PopupMenu.Ornament.NONE);
+            let ornament = PopupMenu.Ornament.NONE;
+            if (p['toggle-state'] === 1)
+                ornament = mark;
+            else if (p['toggle-state'] === -1 && MIXED_ORNAMENT !== undefined)
+                ornament = MIXED_ORNAMENT;
+            item.setOrnament(ornament);
         }
         if (iconChanged && hasIcon(p))
             this._showIcon(entry, p);

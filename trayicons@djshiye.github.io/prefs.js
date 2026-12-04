@@ -207,12 +207,14 @@ function buildIconsPage(settings) {
     resetButton.add_css_class('destructive-action');
     const resetRow = new Adw.ActionRow({
         title: _('Reset order and visibility'),
-        subtitle: _('Shows every icon again, in its default order.'),
+        subtitle: _('Shows every icon again, in the order the apps started.'),
         activatable_widget: resetButton,
     });
     resetRow.add_suffix(resetButton);
     toolsGroup.add(resetRow);
     resetButton.connect('clicked', () => {
+        // The extension re-sorts its list of known icons when icon-order is
+        // cleared, so that the default order is the order apps started in.
         settings.reset('icon-order');
         settings.reset('hidden-icons');
         settings.reset('collapsed-icons');
@@ -231,138 +233,236 @@ function buildIconsPage(settings) {
     forgetRow.add_suffix(forgetButton);
     toolsGroup.add(forgetRow);
     forgetButton.connect('clicked', () => {
-        // The only write prefs makes to known-icons.
+        // The only writes prefs makes to known-icons.
         const keep = settings.get_strv('known-icons').filter(text => {
             const parsed = parseKnownIcons([text]);
             return parsed.length === 0 || parsed[0].active;
         });
         settings.set_strv('known-icons', keep);
+        // Forgotten apps leave no hidden or drawer marks behind.
+        const known = new Set(parseKnownIcons(keep).map(e => e.key));
+        for (const name of ['hidden-icons', 'collapsed-icons']) {
+            const list = settings.get_strv(name);
+            const kept = list.filter(k => known.has(k));
+            if (kept.length !== list.length)
+                settings.set_strv(name, kept);
+        }
     });
 
-    let shownWidgets = [];
-    let rebuildId = 0;
+    // One row per known app, kept between updates so that a change only
+    // touches the rows it concerns (focus and open menus survive).
+    const rows = new Map(); // key -> {row, image, choice, up, down, iconName}
+    let shownKeys = [];      // the keys of `rows` in the order they are in the group
+    let emptyPage = null;
+    let updateId = 0;
+    let syncing = false;     // true while we set widgets from the settings
 
-    const rebuild = () => {
-        rebuildId = 0;
+    const sameList = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
 
-        for (const w of shownWidgets)
-            appsGroup.remove(w);
-        shownWidgets = [];
+    // Which part of the top bar an icon is in: moving only makes sense
+    // among the icons of the same part.
+    const groupOf = (key, hidden, collapsed) =>
+        hidden.has(key) ? 'hidden' : collapsed.has(key) ? 'drawer' : 'bar';
 
-        const hidden = settings.get_strv('hidden-icons');
-        const collapsed = settings.get_strv('collapsed-icons');
-        const entries = sortEntries(
-            parseKnownIcons(settings.get_strv('known-icons')),
-            settings.get_strv('icon-order'));
-        const order = entries.map(e => e.key);
+    // Where the choice dropdown for an icon should point: 0 show, 1 drawer, 2 hide.
+    const choiceOf = (key, hidden, collapsed) =>
+        hidden.has(key) ? 2 : collapsed.has(key) ? 1 : 0;
 
-        const hasOverrides = settings.get_strv('icon-order').length > 0 ||
-            hidden.length > 0 || collapsed.length > 0;
-        resetRow.sensitive = hasOverrides;
-        forgetRow.sensitive = entries.some(e => !e.active);
+    const makeRow = key => {
+        const row = new Adw.ActionRow({use_markup: false});
+        const image = new Gtk.Image({icon_name: FALLBACK_ICON, pixel_size: 24});
+        row.add_prefix(image);
 
-        if (entries.length === 0) {
-            const empty = new Adw.StatusPage({
-                icon_name: 'view-grid-symbolic',
-                title: _('No tray apps yet'),
-                description: _('Apps that put an icon in the top bar will appear here, so you can hide or reorder them.'),
-            });
-            empty.add_css_class('compact');
-            appsGroup.add(empty);
-            shownWidgets.push(empty);
-            return;
-        }
+        const choice = Gtk.DropDown.new_from_strings([
+            _('Show'), _('In drawer'), _('Hide'),
+        ]);
+        choice.valign = Gtk.Align.CENTER;
+        choice.width_request = 136; // Same width for every row.
+        choice.tooltip_text = _('Where this icon appears');
+        row.add_suffix(choice);
+        // Clicking anywhere on the row opens the dropdown.
+        row.activatable_widget = choice;
 
-        const display = Gdk.Display.get_default();
-        const iconTheme = display ? Gtk.IconTheme.get_for_display(display) : null;
-        entries.forEach((entry, index) => {
-            const row = new Adw.ActionRow({
-                title: entry.title,
-                subtitle: entry.active ? _('Running') : _('Not running'),
-                use_markup: false,
-            });
-
-            // Icons that only the app ships (in its own folder) are not in
-            // the icon theme; show a plain app icon instead of a broken one.
-            // GTK also tries the "-symbolic" variant of a name, so do we.
-            const known = iconTheme?.has_icon(entry.iconName) ||
-                iconTheme?.has_icon(`${entry.iconName}-symbolic`);
-            row.add_prefix(new Gtk.Image({
-                icon_name: known ? entry.iconName : FALLBACK_ICON,
-                pixel_size: 24,
-            }));
-
-            // Where the icon lives: 0 = show, 1 = drawer, 2 = hide.
-            const choice = Gtk.DropDown.new_from_strings([
-                _('Show'), _('In drawer'), _('Hide'),
-            ]);
-            choice.valign = Gtk.Align.CENTER;
-            choice.width_request = 136; // Same width for every row.
-            choice.tooltip_text = _('Where this icon appears');
-            choice.update_property([Gtk.AccessibleProperty.LABEL],
-                [_('Visibility of %s').replace('%s', entry.title)]);
-            choice.selected = hidden.includes(entry.key) ? 2
-                : collapsed.includes(entry.key) ? 1 : 0;
-            choice.connect('notify::selected', () => {
-                let h = withoutKey(settings.get_strv('hidden-icons'), entry.key);
-                let c = withoutKey(settings.get_strv('collapsed-icons'), entry.key);
-                if (choice.selected === 2)
-                    h = withKey(h, entry.key);
-                else if (choice.selected === 1)
-                    c = withKey(c, entry.key);
-                settings.set_strv('hidden-icons', h);
-                settings.set_strv('collapsed-icons', c);
-            });
-            row.add_suffix(choice);
-
-            const makeMover = (iconName, tooltip, enabled, delta) => {
-                const b = new Gtk.Button({
-                    icon_name: iconName,
-                    tooltip_text: tooltip,
-                    valign: Gtk.Align.CENTER,
-                    sensitive: enabled,
-                });
-                b.add_css_class('flat');
-                b.update_property([Gtk.AccessibleProperty.LABEL], [tooltip]);
-                b.connect('clicked', () => {
-                    const next = order.slice();
-                    const from = next.indexOf(entry.key);
-                    const to = from + delta;
-                    if (from < 0 || to < 0 || to >= next.length)
-                        return;
-                    [next[from], next[to]] = [next[to], next[from]];
-                    settings.set_strv('icon-order', next);
-                });
-                return b;
+        choice.connect('notify::selected', () => {
+            if (syncing)
+                return;
+            const h = withoutKey(settings.get_strv('hidden-icons'), key);
+            const c = withoutKey(settings.get_strv('collapsed-icons'), key);
+            const next = {
+                'hidden-icons': choice.selected === 2 ? withKey(h, key) : h,
+                'collapsed-icons': choice.selected === 1 ? withKey(c, key) : c,
             };
-            row.add_suffix(makeMover('go-up-symbolic', _('Move left in the top bar'),
-                index > 0, -1));
-            row.add_suffix(makeMover('go-down-symbolic', _('Move right in the top bar'),
-                index < entries.length - 1, 1));
-
-            appsGroup.add(row);
-            shownWidgets.push(row);
+            // Only write what changed: each write wakes the tray up.
+            for (const [name, list] of Object.entries(next)) {
+                if (!sameList(settings.get_strv(name), list))
+                    settings.set_strv(name, list);
+            }
         });
+
+        const makeMover = (iconName, tooltip, delta) => {
+            const b = new Gtk.Button({
+                icon_name: iconName,
+                tooltip_text: tooltip,
+                valign: Gtk.Align.CENTER,
+            });
+            b.add_css_class('flat');
+            b.update_property([Gtk.AccessibleProperty.LABEL], [tooltip]);
+            b.connect('clicked', () => moveKey(key, delta));
+            return b;
+        };
+        const up = makeMover('go-up-symbolic', _('Move earlier'), -1);
+        const down = makeMover('go-down-symbolic', _('Move later'), 1);
+        row.add_suffix(up);
+        row.add_suffix(down);
+        return {row, image, choice, up, down, iconName: null};
     };
 
-    // Rebuild once, outside the signal that triggered it.
-    const scheduleRebuild = () => {
-        if (rebuildId !== 0)
+    // Swaps an icon with its nearest neighbour in the same part of the top
+    // bar, so that every click shows in the bar.
+    const moveKey = (key, delta) => {
+        const order = currentEntries().map(e => e.key);
+        const hidden = new Set(settings.get_strv('hidden-icons'));
+        const collapsed = new Set(settings.get_strv('collapsed-icons'));
+        const from = order.indexOf(key);
+        if (from < 0)
             return;
-        rebuildId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-            rebuild();
+        const group = groupOf(key, hidden, collapsed);
+        let to = from + delta;
+        while (to >= 0 && to < order.length &&
+               groupOf(order[to], hidden, collapsed) !== group)
+            to += delta;
+        if (to < 0 || to >= order.length)
+            return;
+        [order[from], order[to]] = [order[to], order[from]];
+        settings.set_strv('icon-order', order);
+    };
+
+    const currentEntries = () => sortEntries(
+        parseKnownIcons(settings.get_strv('known-icons')),
+        settings.get_strv('icon-order'));
+
+    // Brings the list in line with the settings, changing only what differs.
+    const update = () => {
+        updateId = 0;
+
+        const hiddenList = settings.get_strv('hidden-icons');
+        const hidden = new Set(hiddenList);
+        const collapsed = new Set(settings.get_strv('collapsed-icons'));
+        const entries = currentEntries();
+        const keys = entries.map(e => e.key);
+
+        resetRow.sensitive = settings.get_strv('icon-order').length > 0 ||
+            hidden.size > 0 || collapsed.size > 0;
+        forgetRow.sensitive = entries.some(e => !e.active);
+
+        // A friendly note instead of an empty list.
+        if (entries.length === 0) {
+            if (!emptyPage) {
+                emptyPage = new Adw.StatusPage({
+                    icon_name: 'view-grid-symbolic',
+                    title: _('No tray icons yet'),
+                    description: _('Apps that put an icon in the top bar show up here.'),
+                });
+                emptyPage.add_css_class('compact');
+                appsGroup.add(emptyPage);
+            }
+        } else if (emptyPage) {
+            appsGroup.remove(emptyPage);
+            emptyPage = null;
+        }
+
+        const focus = appsGroup.get_root()?.get_focus?.() ?? null;
+        syncing = true;
+        try {
+            // Rows of apps that are gone.
+            for (const [key, r] of [...rows]) {
+                if (!keys.includes(key)) {
+                    appsGroup.remove(r.row);
+                    rows.delete(key);
+                    shownKeys = shownKeys.filter(k => k !== key);
+                }
+            }
+
+            const display = Gdk.Display.get_default();
+            const iconTheme = display ? Gtk.IconTheme.get_for_display(display) : null;
+            const fresh = [];
+            for (const entry of entries) {
+                let r = rows.get(entry.key);
+                if (!r) {
+                    r = makeRow(entry.key);
+                    rows.set(entry.key, r);
+                    fresh.push(entry.key);
+                }
+                if (r.row.title !== entry.title)
+                    r.row.title = entry.title;
+                // Buttons of other extensions are not apps that run or not.
+                const subtitle = entry.key.startsWith('ext:') ? _('Extension button')
+                    : entry.active ? _('Running') : _('Not running');
+                if (r.row.subtitle !== subtitle)
+                    r.row.subtitle = subtitle;
+                r.choice.update_property([Gtk.AccessibleProperty.LABEL],
+                    [_('Visibility of %s').replace('%s', entry.title)]);
+
+                // Icons that only the app ships (in its own folder) are not in
+                // the icon theme; show a plain app icon instead of a broken one.
+                // GTK also tries the "-symbolic" variant of a name, so do we.
+                if (r.iconName !== entry.iconName) {
+                    r.iconName = entry.iconName;
+                    const known = iconTheme?.has_icon(entry.iconName) ||
+                        iconTheme?.has_icon(`${entry.iconName}-symbolic`);
+                    r.image.icon_name = known ? entry.iconName : FALLBACK_ICON;
+                }
+
+                const want = choiceOf(entry.key, hidden, collapsed);
+                if (r.choice.selected !== want)
+                    r.choice.selected = want;
+            }
+
+            // The group has no way to move a row: only when the order really
+            // changed (or rows were added in the middle), put them back in order.
+            const wanted = keys.slice();
+            const present = shownKeys.filter(k => rows.has(k));
+            if (fresh.length > 0 || !sameList(present, wanted.filter(k => present.includes(k)))) {
+                for (const k of present)
+                    appsGroup.remove(rows.get(k).row);
+                for (const k of wanted)
+                    appsGroup.add(rows.get(k).row);
+                shownKeys = wanted;
+                // Taking a row out drops the keyboard focus: give it back.
+                if (focus && focus.get_mapped?.())
+                    focus.grab_focus();
+            }
+
+            // An arrow is live only when there is a neighbour to swap with.
+            const groups = keys.map(k => groupOf(k, hidden, collapsed));
+            keys.forEach((k, i) => {
+                const r = rows.get(k);
+                r.up.sensitive = groups.slice(0, i).includes(groups[i]);
+                r.down.sensitive = groups.slice(i + 1).includes(groups[i]);
+            });
+        } finally {
+            syncing = false;
+        }
+    };
+
+    // Update once, outside the signal that triggered it.
+    const scheduleUpdate = () => {
+        if (updateId !== 0)
+            return;
+        updateId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            update();
             return GLib.SOURCE_REMOVE;
         });
     };
 
     for (const key of ['known-icons', 'icon-order', 'hidden-icons', 'collapsed-icons'])
-        connectSetting(settings, `changed::${key}`, scheduleRebuild);
+        connectSetting(settings, `changed::${key}`, scheduleUpdate);
 
-    rebuild();
+    update();
     page._cancelRebuild = () => {
-        if (rebuildId !== 0) {
-            GLib.source_remove(rebuildId);
-            rebuildId = 0;
+        if (updateId !== 0) {
+            GLib.source_remove(updateId);
+            updateId = 0;
         }
     };
     return page;
@@ -404,6 +504,27 @@ function buildAppearancePage(settings) {
         ['glass', _('Glass pill (for translucent or blurred panels)')],
     ]);
 
+    // Puts back only the look of the tray; which icons are shown, hidden or
+    // in the drawer is on the Icons page and is left alone.
+    const resetGroup = new Adw.PreferencesGroup();
+    page.add(resetGroup);
+    const resetButton = new Gtk.Button({
+        label: _('Reset appearance'),
+        valign: Gtk.Align.CENTER,
+    });
+    const resetRow = new Adw.ActionRow({
+        title: _('Reset appearance'),
+        subtitle: _('Puts the placement, size, spacing, style and background back to their defaults.'),
+        activatable_widget: resetButton,
+    });
+    resetRow.add_suffix(resetButton);
+    resetGroup.add(resetRow);
+    resetButton.connect('clicked', () => {
+        for (const key of ['tray-position', 'tray-index', 'icon-size', 'icon-spacing',
+            'icon-style', 'icon-opacity', 'icon-brightness', 'icon-contrast', 'group-style'])
+            settings.reset(key);
+    });
+
     return page;
 }
 
@@ -435,7 +556,10 @@ function buildBehaviorPage(settings) {
     addSwitchRow(settings, display, _('Highlight icons that need attention'),
         'attention-highlight');
 
-    const compat = new Adw.PreferencesGroup({title: _('Compatibility')});
+    const compat = new Adw.PreferencesGroup({
+        title: _('Compatibility'),
+        description: _('Buttons from other extensions next to the tray are managed too: drag them to reorder, and they get the same spacing. Hide or tuck them away on the Icons page.'),
+    });
     page.add(compat);
     addSwitchRow(settings, compat, _('Legacy tray icons'), 'legacy-tray',
         _('Icons from older X11 apps, such as some Wine programs'));
