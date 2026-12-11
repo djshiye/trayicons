@@ -83,6 +83,14 @@ export class Tray {
         // Another extension (a dock or panel manager) may move the whole tray
         // to a different parent: the buttons we took belong to the old one.
         this._parentId = this._box.connect('parent-set', () => this._onParentSet());
+        // When GNOME Shell tears the panel down (logout, shutdown) it destroys our box
+        // with everything in it, before disable() runs. From then on nothing may touch
+        // the buttons: some are already disposed.
+        this._boxGone = false;
+        this._layoutIdle = 0;
+        this._boxDestroyId = this._box.connect('destroy', () => {
+            this._boxGone = true;
+        });
 
         watcher.connectObject(
             'item-added', (_w, item) => this._addItem(item),
@@ -201,7 +209,7 @@ export class Tray {
     // An extension adds its button to the box right after naming it in the
     // status area; take it once that call is done.
     _takeForeignSoon() {
-        if (this._foreignIdle)
+        if (this._foreignIdle || this._boxGone)
             return;
         this._foreignIdle = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
             this._foreignIdle = 0;
@@ -241,7 +249,7 @@ export class Tray {
             icon.nextSibling = kids.slice(kids.indexOf(container) + 1).find(c =>
                 c === this._box ||
                 (!this._takeableRole(c) && ![...this._foreign.values()].some(f => f.container === c))) ?? null;
-            icon.destroyId = container.connect('destroy', () => this._forgetForeign(icon));
+            icon.destroyId = container.connect('destroy', () => this._forgetForeign(icon, true));
             // Its extension may move it elsewhere itself: let it go then.
             icon.parentId = container.connect('parent-set', () => {
                 if (!this._movingForeign && container.get_parent() !== this._box)
@@ -262,16 +270,33 @@ export class Tray {
     }
 
     // Its extension destroyed it (turned off) or moved it away.
-    _forgetForeign(icon) {
+    // `dying`: its button is being destroyed. Its siblings may be going too (the
+    // Shell tearing the panel down), so the relayout waits for the main loop.
+    _forgetForeign(icon, dying = false) {
         if (this._foreign.get(icon.trayKey) !== icon)
             return;
         this._foreign.delete(icon.trayKey);
         icon.container.disconnect(icon.destroyId);
         icon.container.disconnect(icon.parentId);
         icon.release();
+        if (dying || this._boxGone) {
+            this._layoutSoon();
+            return;
+        }
         this._layout();
         // Moved back next to the tray: take it in again.
         this._takeForeignSoon();
+    }
+
+    _layoutSoon() {
+        if (this._layoutIdle || this._boxGone || !this._box)
+            return;
+        this._layoutIdle = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            this._layoutIdle = 0;
+            this._layout();
+            this._takeForeignSoon();
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     _spaceForeign() {
@@ -481,8 +506,11 @@ export class Tray {
 
     /** True when the tray (or the box holding it) stacks icons top to bottom. */
     _isVertical() {
-        const v = a => !!a && (a.orientation === Clutter.Orientation.VERTICAL ||
-            a.vertical === true);
+        // St.BoxLayout has `orientation` since GNOME 48 and warns when `vertical` is
+        // read; older Shells only have `vertical`.
+        const v = a => !!a && ('orientation' in a
+            ? a.orientation === Clutter.Orientation.VERTICAL
+            : a.vertical === true);
         return v(this._box) || v(this._box?.get_parent());
     }
 
@@ -517,7 +545,7 @@ export class Tray {
 
     /** Sort and show/hide every button according to the settings. */
     _layout() {
-        if (!this._box)
+        if (!this._box || this._boxGone)
             return;
         const hidden = new Set(this._settings.get_strv('hidden-icons'));
         const collapsed = new Set(this._settings.get_strv('collapsed-icons'));
@@ -844,9 +872,12 @@ export class Tray {
     }
 
     destroy() {
+        if (this._layoutIdle) {
+            GLib.source_remove(this._layoutIdle);
+            this._layoutIdle = 0;
+        }
         this._drag?.button.cancelPress();
         this._drag = null;
-        this._box.disconnect(this._parentId);
         // Save the order and titles once while the buttons are still here,
         // with nothing marked as running: the tray is off from now on.
         this._knownWriter.cancel();
@@ -856,15 +887,36 @@ export class Tray {
         St.TextureCache.get_default().disconnect(this._themeId);
         this._themeContext.disconnect(this._scaleId);
         this._watcher.disconnectObject(this);
-        if (this._legacyManager)
-            this._stopLegacy();
-        // Before the box goes: the extensions' buttons are theirs.
-        this._releaseForeign();
-        for (const b of this._buttons.values())
-            b.destroy();
-        this._buttons.clear();
-        this._drawer.destroy();
-        this._box.destroy();
+        if (this._boxGone) {
+            // The Shell already destroyed the panel with our box and every button
+            // in it (logout, shutdown): each cleaned up on its own 'destroy'. Only
+            // let go of them here; touching them would reach disposed objects.
+            if (this._foreignIdle)
+                GLib.source_remove(this._foreignIdle);
+            this._foreignIdle = 0;
+            this._foreignIds = [];
+            this._foreignBox = null;
+            this._foreign.clear();
+            this._buttons.clear();
+            if (this._legacyManager) {
+                try {
+                    this._legacyManager.unmanage_screen();
+                } catch {}
+                this._legacyManager = null;
+            }
+        } else {
+            this._box.disconnect(this._parentId);
+            this._box.disconnect(this._boxDestroyId);
+            if (this._legacyManager)
+                this._stopLegacy();
+            // Before the box goes: the extensions' buttons are theirs.
+            this._releaseForeign();
+            for (const b of this._buttons.values())
+                b.destroy();
+            this._buttons.clear();
+            this._drawer.destroy();
+            this._box.destroy();
+        }
         this._box = null;
         this._settings = null;
         // The teardown above re-arms the writer (_stopLegacy runs _layout);
