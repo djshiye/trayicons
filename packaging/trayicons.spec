@@ -83,6 +83,9 @@ test -x %{buildroot}%{_bindir}/trayicons-enable
 %{_licensedir}/%{name}
 
 %changelog
+* Fri Dec 11 2026 Dino Klisura <115914552+djshiye@users.noreply.github.com> - 1.4-1
+- Logging out no longer fills the log with warnings about panel buttons GNOME Shell already removed
+
 * Fri Dec 04 2026 Dino Klisura <115914552+djshiye@users.noreply.github.com> - 1.3-1
 - Keyboard: Enter or Space opens the app, Menu or Shift+F10 opens its menu, tooltips show on focus
 - Animated and busy icons keep updating; apps that hide and show their icon quickly keep it
