@@ -83,6 +83,9 @@ test -x %{buildroot}%{_bindir}/trayicons-enable
 %{_licensedir}/%{name}
 
 %changelog
+* Sat Dec 19 2026 Dino Klisura <115914552+djshiye@users.noreply.github.com> - 1.4.1-1
+- Packages for Elite 0.2: each app installs from its own signed repository, and takes over its files from the old Elite package
+
 * Fri Dec 11 2026 Dino Klisura <115914552+djshiye@users.noreply.github.com> - 1.4-1
 - Logging out no longer fills the log with warnings about panel buttons GNOME Shell already removed
 
