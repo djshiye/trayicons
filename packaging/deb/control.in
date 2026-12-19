@@ -3,6 +3,8 @@ Version: @VERSION@
 Architecture: all
 Maintainer: Dino Klisura <115914552+djshiye@users.noreply.github.com>
 Installed-Size: @SIZE@
+Replaces: elite (<< 0.2.0~)
+Breaks: elite (<< 0.2.0~)
 Depends: gnome-shell (>= 46), libglib2.0-bin, gjs
 Section: gnome
 Priority: optional

@@ -48,7 +48,7 @@ record                   publishes the release
   verifies. Anything else is left out.
 - **Repositories** (`repo.yml`) has no key and can't sign. It publishes only if every package
   and index is signed by the key in `packaging/RPM-GPG-KEY-trayicons` on `main`, real `apt`
-  (Ubuntu 26.04) and `pacman` (Arch) accept the repositories, and the version is not older than
+  (Ubuntu 26.10) and `pacman` (Arch) accept the repositories, and the version is not older than
   the one the site serves.
 - **Your PC** checks the index and every package against the key it trusts. It never takes a new
   key from the web by itself.
