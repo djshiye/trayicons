@@ -77,3 +77,5 @@ jobs:
           b = s.index("REPO_INDEX_EOF\n)")
           assert s[a:b] == open("packaging/repo_index.py").read(), "packaging/trayicons-sign carries a different repo_index.py"
           PY
+          # The signer keeps itself up to date only from a release it has checked.
+          python3 -I packaging/sign-update-test.py
