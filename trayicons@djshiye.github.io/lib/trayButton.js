@@ -463,8 +463,8 @@ function canInteract(actor) {
 /** Shared look-and-feel for both kinds of tray button. */
 const TrayButtonBase = GObject.registerClass(
 class TrayButtonBase extends PanelMenu.Button {
-    _init(settings, accessibleName, dontCreateMenu) {
-        super._init(0.5, accessibleName, dontCreateMenu);
+    constructor(settings, accessibleName, dontCreateMenu) {
+        super(0.5, accessibleName, dontCreateMenu);
         // GNOME 49+ opens panel menus from a click gesture. Tray icons need
         // every button (left, middle, right, scroll), so turn it off and read
         // raw events instead. Spawn recognises such buttons and replays
@@ -669,8 +669,8 @@ class TrayButtonBase extends PanelMenu.Button {
 export const TrayButton = GObject.registerClass({
     Signals: {'tray-changed': {param_types: [GObject.TYPE_STRING]}},
 }, class TrayButton extends TrayButtonBase {
-    _init(item, settings) {
-        super._init(settings, item.title || item.key, false);
+    constructor(item, settings) {
+        super(settings, item.title || item.key, false);
         this.item = item;
         this._dbusMenu = null;
         this._menuLoading = false;
@@ -1223,8 +1223,8 @@ export const TrayButton = GObject.registerClass({
 /** Wraps an old XEmbed icon (Shell.TrayIcon) in a panel button. */
 export const LegacyTrayButton = GObject.registerClass(
 class LegacyTrayButton extends TrayButtonBase {
-    _init(trayIcon, settings) {
-        super._init(settings, trayIcon.title || trayIcon.wm_class || 'Tray icon', true);
+    constructor(trayIcon, settings) {
+        super(settings, trayIcon.title || trayIcon.wm_class || 'Tray icon', true);
         this.trayIcon = trayIcon;
         this.add_style_class_name('trayicons-legacy');
 
