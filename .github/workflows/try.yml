@@ -165,12 +165,13 @@ jobs:
   # only read.
   all-ten:
     needs: [rpm, deb, arch]
-    uses: djshiye/Elite/.github/workflows/all-ten.yml@6a381ad4fbd0a6d4a747d9727d10992880701045a89925c903285774347092e0
+    uses: djshiye/Elite/.github/workflows/all-ten.yml@732ef3544cd21cd97aa642747d0d47ad2b1707601237a18b83a7ebb996c072c5
     permissions:
       contents: read
     with:
       module: trayicons
       rpm: release-rpms
+      ref: 732ef3544cd21cd97aa642747d0d47ad2b1707601237a18b83a7ebb996c072c5
 
   # The last step: needs everything above. Puts the packages together, records where they
   # came from, and makes the draft release.
